@@ -44,7 +44,7 @@ Dependencies point downward only. ui never touches FFmpeg. ui and cli reach the 
 
 ## Gates before "done"
 cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test; cargo build --release.
-Run the app and exercise each "Done when" item. Report what you actually ran. If you could not verify something, say "not verified".
+Run the app and exercise each "Done when" item. For every step or fix that touches the UI, launch the built app yourself, capture real screenshots of the main window, open menus, and modified dialogs, inspect every screenshot visually (fixing any clipping, alignment, padding, contrast, or colour issues before asking the user to approve). Report what you actually ran. If you could not verify something, say "not verified".
 
 ## End of step
 Update docs/STATE.md (built, known issues, decisions). Delete any previous `kiri.exe` in the repo root, then copy the newly built release binary (`target/release/kiri.exe` on Windows) to the repo root (`./kiri.exe`) so the user can double-click/run it directly (keep `/kiri.exe` in `.gitignore`). Do not commit yet: report what you verified and ask the user for approval first. Only after the user approves the step, delete `./kiri.exe` from the repo root and commit `"step NN: title"`. Stop.

@@ -86,18 +86,39 @@ fn run(raw_args: &[OsString]) -> i32 {
             params_file,
             project_path,
             save_path,
+            settings_path,
         } => run_single(
             &command,
             params_json.as_deref(),
             params_file.as_deref(),
             project_path.as_deref(),
             save_path.as_deref(),
+            settings_path.as_deref(),
         ),
         CliAction::Batch {
             source,
             project_path,
             save_path,
-        } => run_batch(&source, project_path.as_deref(), save_path.as_deref()),
+            settings_path,
+        } => run_batch(
+            &source,
+            project_path.as_deref(),
+            save_path.as_deref(),
+            settings_path.as_deref(),
+        ),
+    }
+}
+
+fn build_engine(settings_path: Option<&Path>) -> Engine {
+    match settings_path {
+        Some(path) => {
+            let engine = Engine::with_settings_path(path.to_path_buf());
+            if let Some(warning) = engine.settings_warning() {
+                tracing::warn!("{warning}");
+            }
+            engine
+        }
+        None => Engine::new(),
     }
 }
 
@@ -107,13 +128,14 @@ fn run_single(
     params_file: Option<&Path>,
     project_path: Option<&Path>,
     save_path: Option<&Path>,
+    settings_path: Option<&Path>,
 ) -> i32 {
     let params = match load_params(params_json, params_file) {
         Ok(value) => value,
         Err(err) => return print_error(command, err.code, err.message),
     };
 
-    let mut engine = Engine::new();
+    let mut engine = build_engine(settings_path);
     if let Some(path) = project_path
         && let Err(err) = engine.open_project(path)
     {
@@ -138,7 +160,12 @@ fn run_single(
     write_json(&response, EXIT_OK)
 }
 
-fn run_batch(source: &BatchSource, project_path: Option<&Path>, save_path: Option<&Path>) -> i32 {
+fn run_batch(
+    source: &BatchSource,
+    project_path: Option<&Path>,
+    save_path: Option<&Path>,
+    settings_path: Option<&Path>,
+) -> i32 {
     let raw = match read_batch_source(source) {
         Ok(bytes) => bytes,
         Err(err) => return print_error("batch", err.code, err.message),
@@ -154,7 +181,7 @@ fn run_batch(source: &BatchSource, project_path: Option<&Path>, save_path: Optio
         }
     };
 
-    let mut engine = Engine::new();
+    let mut engine = build_engine(settings_path);
     if let Some(path) = project_path
         && let Err(err) = engine.open_project(path)
     {

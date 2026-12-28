@@ -7,7 +7,7 @@ mod diagnostics;
 use std::process::ExitCode;
 
 use eframe::{NativeOptions, Renderer};
-use kiri_engine::{APP_NAME, Engine};
+use kiri_engine::{APP_NAME, Engine, default_settings_path};
 use kiri_ui::KiriApp;
 use kiri_ui::theme::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE};
 
@@ -21,6 +21,22 @@ fn main() -> ExitCode {
         "starting Kiri"
     );
 
+    let engine = match default_settings_path() {
+        Some(path) => {
+            let engine = Engine::with_settings_path(path);
+            if let Some(warning) = engine.settings_warning() {
+                tracing::warn!("{warning}");
+            }
+            engine
+        }
+        None => {
+            tracing::warn!(
+                "could not resolve per-user settings directory; using in-memory defaults"
+            );
+            Engine::new()
+        }
+    };
+
     let options = NativeOptions {
         renderer: Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
@@ -33,7 +49,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(KiriApp::new(&cc.egui_ctx, Engine::new())))),
+        Box::new(move |cc| Ok(Box::new(KiriApp::new(&cc.egui_ctx, engine)))),
     );
 
     match result {

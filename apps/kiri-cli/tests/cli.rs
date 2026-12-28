@@ -169,3 +169,90 @@ fn batch_runs_in_order_and_stops_on_first_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settings_survive_cli_restart_and_corrupt_file_falls_back() {
+    let dir = temp_dir("settings");
+    let settings_path = dir.join("settings.json");
+    let settings_arg = settings_path.to_str().unwrap();
+
+    let set = Command::new(cli_bin())
+        .args([
+            "run",
+            "settings.set",
+            "--settings",
+            settings_arg,
+            "--params",
+            r##"{"theme":"system","accent_color":"#6366f1","ui_scale":1.5}"##,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set.status.code(), Some(0));
+    let set_json: Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(set_json["ok"], true);
+    assert_eq!(set_json["data"]["theme"], "system");
+
+    let get = Command::new(cli_bin())
+        .args(["run", "settings.get", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    assert_eq!(get.status.code(), Some(0));
+    let get_json: Value = serde_json::from_slice(&get.stdout).unwrap();
+    assert_eq!(get_json["data"]["accent_color"], "#6366f1");
+    assert_eq!(get_json["data"]["ui_scale"], 1.5);
+
+    // Corrupt settings file must not crash and must return defaults with exit 0.
+    let corrupt_path = dir.join("corrupt.json");
+    fs::write(&corrupt_path, "{corrupt").unwrap();
+    let corrupt = Command::new(cli_bin())
+        .args([
+            "run",
+            "settings.get",
+            "--settings",
+            corrupt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(corrupt.status.code(), Some(0));
+    let corrupt_json: Value = serde_json::from_slice(&corrupt.stdout).unwrap();
+    assert_eq!(corrupt_json["ok"], true);
+    assert_eq!(corrupt_json["data"]["theme"], "dark");
+    assert_eq!(corrupt_json["data"]["accent_color"], "#35b5b0");
+    assert_eq!(corrupt_json["data"]["ui_scale"], 1.0);
+    assert!(!corrupt.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn layout_reset_command_works_headlessly() {
+    let dir = temp_dir("layout-cli");
+    let settings_path = dir.join("settings.json");
+    let settings_arg = settings_path.to_str().unwrap();
+
+    let custom = r#"{"layout":{"kind":"tabs","active":0,"children":[{"kind":"pane","panel":"media"},{"kind":"pane","panel":"viewer"},{"kind":"pane","panel":"inspector"},{"kind":"pane","panel":"timeline"}]}}"#;
+    let set = Command::new(cli_bin())
+        .args([
+            "run",
+            "layout.set",
+            "--settings",
+            settings_arg,
+            "--params",
+            custom,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set.status.code(), Some(0));
+    let set_json: Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(set_json["data"]["kind"], "tabs");
+
+    let reset = Command::new(cli_bin())
+        .args(["run", "layout.reset", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    assert_eq!(reset.status.code(), Some(0));
+    let reset_json: Value = serde_json::from_slice(&reset.stdout).unwrap();
+    assert_eq!(reset_json["data"]["kind"], "split");
+
+    let _ = fs::remove_dir_all(&dir);
+}

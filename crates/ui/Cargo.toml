@@ -9,6 +9,7 @@ description = "egui UI shell for Kiri, consuming only kiri-engine."
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
+egui_tiles.workspace = true
 kiri-engine.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

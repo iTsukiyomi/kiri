@@ -7,3 +7,4 @@ description: Run one build step, e.g. /step 05
 4. Load relevant skills, check crate docs, post a short plan.
 5. Implement only that step. Run all gates and "Done when" checks.
 6. Update STATE.md, replace any old root `kiri.exe` with the newly built `target/release/kiri.exe`, report, and ask the user for approval. After the user approves, delete the root `kiri.exe` and commit `"step NN: title"`, then stop.
+IF you already read AGENTS.md, the rules or a skill in this conversation and it hasnt changed, dont read it again. Always read the new step file and docs/STATE.md

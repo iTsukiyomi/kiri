@@ -86,7 +86,17 @@ pub fn load_project_file(path: &Path) -> Result<Project, EngineError> {
 /// Returns [`EngineError`] if serialization, directory creation, write, sync, or rename fails.
 pub fn save_project_file(project: &Project, path: &Path) -> Result<(), EngineError> {
     project.validate()?;
+    let payload = serde_json::to_vec_pretty(project)
+        .map_err(|err| EngineError::Internal(format!("failed to serialize project: {err}")))?;
+    write_bytes_atomic(&payload, path, "project")
+}
 
+/// Atomically writes `payload` followed by a trailing newline to `path`.
+pub(crate) fn write_bytes_atomic(
+    payload: &[u8],
+    path: &Path,
+    label: &str,
+) -> Result<(), EngineError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -100,12 +110,9 @@ pub fn save_project_file(project: &Project, path: &Path) -> Result<(), EngineErr
         })?;
     }
 
-    let payload = serde_json::to_vec_pretty(project)
-        .map_err(|err| EngineError::Internal(format!("failed to serialize project: {err}")))?;
-
-    let (temp_path, mut file) = create_unique_temp_file(parent, path)?;
+    let (temp_path, mut file) = create_unique_temp_file(parent, path, label)?;
     let write_result = file
-        .write_all(&payload)
+        .write_all(payload)
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all());
     drop(file);
@@ -129,11 +136,15 @@ pub fn save_project_file(project: &Project, path: &Path) -> Result<(), EngineErr
     Ok(())
 }
 
-fn create_unique_temp_file(parent: &Path, target: &Path) -> Result<(PathBuf, File), EngineError> {
+fn create_unique_temp_file(
+    parent: &Path,
+    target: &Path,
+    label: &str,
+) -> Result<(PathBuf, File), EngineError> {
     let base = target.file_name().ok_or_else(|| {
-        EngineError::InvalidParams("project path must include a file name".into())
+        EngineError::InvalidParams(format!("{label} path must include a file name"))
     })?;
-    let base_prefix = truncated_base_name(base);
+    let base_prefix = truncated_base_name(base, label);
     let pid = std::process::id();
 
     for _ in 0..MAX_TEMP_ATTEMPTS {
@@ -163,7 +174,7 @@ fn create_unique_temp_file(parent: &Path, target: &Path) -> Result<(PathBuf, Fil
     ))
 }
 
-fn truncated_base_name(base: &std::ffi::OsStr) -> OsString {
+fn truncated_base_name(base: &std::ffi::OsStr, fallback: &str) -> OsString {
     match base.to_str() {
         Some(text) if text.len() > MAX_TEMP_BASE_BYTES => {
             let mut end = MAX_TEMP_BASE_BYTES;
@@ -174,7 +185,7 @@ fn truncated_base_name(base: &std::ffi::OsStr) -> OsString {
         }
         Some(text) => OsString::from(text),
         // Preserve non-UTF-8 OS filenames by using a fixed safe ASCII prefix for the temp file.
-        None => OsString::from("project"),
+        None => OsString::from(fallback),
     }
 }
 

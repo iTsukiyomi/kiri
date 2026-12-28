@@ -36,4 +36,16 @@ pub enum CoreError {
     /// The project revision counter overflowed.
     #[error("project revision overflowed")]
     RevisionOverflow,
+
+    /// An accent colour string is not a valid `#RRGGBB` hex value.
+    #[error("invalid accent colour '{0}': expected #RRGGBB hex format")]
+    InvalidAccentColor(String),
+
+    /// Application settings failed validation.
+    #[error("invalid settings: {0}")]
+    InvalidSettings(String),
+
+    /// A workspace panel layout failed validation.
+    #[error("invalid layout: {0}")]
+    InvalidLayout(String),
 }

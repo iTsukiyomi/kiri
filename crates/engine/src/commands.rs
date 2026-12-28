@@ -172,7 +172,118 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
                 }
             }),
         },
+        CommandDescriptor {
+            id: "settings.get".into(),
+            title: "Get Settings".into(),
+            description: "Returns the active versioned application settings and layout.".into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: settings_schema(),
+        },
+        CommandDescriptor {
+            id: "settings.set".into(),
+            title: "Update Settings".into(),
+            description:
+                "Updates theme, accent colour, UI scale, or layout and persists them if configured."
+                    .into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "theme": { "type": "string", "enum": ["dark", "light", "system"] },
+                    "editor_theme": { "type": "string", "enum": ["titanium", "basalt", "spruce", "ink"] },
+                    "accent_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                    "ui_scale": { "type": "number", "minimum": 0.75, "maximum": 2.0 },
+                    "layout": layout_schema()
+                }
+            }),
+            result_schema: settings_schema(),
+        },
+        CommandDescriptor {
+            id: "settings.reset".into(),
+            title: "Reset Settings".into(),
+            description: "Resets all application settings and layout to defaults.".into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: settings_schema(),
+        },
+        CommandDescriptor {
+            id: "layout.get".into(),
+            title: "Get Layout".into(),
+            description: "Returns the active dockable panel layout tree.".into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: layout_schema(),
+        },
+        CommandDescriptor {
+            id: "layout.set".into(),
+            title: "Set Layout".into(),
+            description: "Validates and applies a dockable panel layout tree.".into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["layout"],
+                "additionalProperties": false,
+                "properties": {
+                    "layout": layout_schema()
+                }
+            }),
+            result_schema: layout_schema(),
+        },
+        CommandDescriptor {
+            id: "layout.reset".into(),
+            title: "Reset Layout".into(),
+            description: "Resets the workspace panel layout to the default arrangement.".into(),
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: layout_schema(),
+        },
     ]
+}
+
+fn layout_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": ["kind"],
+        "additionalProperties": false,
+        "properties": {
+            "kind": { "type": "string", "enum": ["pane", "split", "tabs"] },
+            "panel": { "type": "string", "enum": ["media", "viewer", "inspector", "timeline"] },
+            "axis": { "type": "string", "enum": ["horizontal", "vertical"] },
+            "shares": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 } },
+            "children": { "type": "array", "items": { "type": "object" } },
+            "active": { "type": "integer", "minimum": 0 }
+        }
+    })
+}
+
+fn settings_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": ["schema_version", "theme", "editor_theme", "accent_color", "ui_scale", "layout"],
+        "additionalProperties": false,
+        "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 },
+            "theme": { "type": "string", "enum": ["dark", "light", "system"] },
+            "editor_theme": { "type": "string", "enum": ["titanium", "basalt", "spruce", "ink"] },
+            "accent_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            "ui_scale": { "type": "number", "minimum": 0.75, "maximum": 2.0 },
+            "layout": layout_schema()
+        }
+    })
 }
 
 fn project_summary_schema() -> serde_json::Value {

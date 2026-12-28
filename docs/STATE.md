@@ -2,6 +2,32 @@
 
 ## Completed steps
 - **Step 01: done** — Workspace skeleton and UI shell (`K01.1`-`K01.9`). Approved by user.
+- **Step 02: done** — Settings window and dockable layout (`K02.1`-`K02.4`). Approved by user.
+
+## Built in Step 02
+- **Core (`kiri-core/src/settings.rs`):**
+  - `SETTINGS_SCHEMA_VERSION = 1`, `ThemeMode` (`dark`, `light`, `system`), `EditorTheme` (`titanium`, `basalt`, `spruce`, `ink`; `#[serde(default)]` for backwards compatibility), `AccentColor` (validated normalized `#rrggbb`, default `#35b5b0`), `ui_scale` (`0.75..=2.0`, finite, default `1.0`).
+  - Framework-independent dock layout tree: `PanelId` (`media`, `viewer`, `inspector`, `timeline`), `LayoutAxis` (`horizontal`, `vertical`), `LayoutNode` (`pane`, `split`, `tabs`) with strict hostile-input validation (max depth 16, max nodes 64, max children 16, finite positive shares whose sum is finite and positive, valid active tab index, every panel appears exactly once).
+  - `Settings` (`deny_unknown_fields`) with immutable update helpers and `approx_eq`.
+- **Engine (`kiri-engine`):**
+  - Extracted shared `write_bytes_atomic` helper in `storage.rs` for both projects and settings.
+  - Added `settings_storage.rs`: zero-dep per-user config path (`%APPDATA%\kiri\settings.json` on Windows, `Library/Application Support/kiri/settings.json` on macOS, `$XDG_CONFIG_HOME` / `~/.config/kiri/settings.json` on Linux), 1 MiB size cap, `load_settings_file` (missing -> silent defaults; corrupt/oversized/bad-schema -> defaults + warning without overwriting the corrupt file), atomic `save_settings_file`.
+  - Added `Engine::with_settings_path`, `settings()`, `settings_path()`, `settings_warning()`, `clear_settings_warning()`, `save_settings()`. No-op settings commits skip disk writes.
+  - Registered 6 new commands with JSON schemas (`additionalProperties: false`): `settings.get`, `settings.set`, `settings.reset`, `layout.get`, `layout.set`, `layout.reset`.
+- **Headless CLI (`apps/kiri-cli`):**
+  - Added `--settings <path>` option on `run` and `batch` (supports non-UTF-8 paths via `OsString`). Corrupt settings warnings log to stderr so stdout stays strictly JSON and exit code stays `0`.
+- **UI (`kiri-ui` + `apps/kiri`):**
+  - Added `egui_tiles = "0.19"` (`default-features = false`, `MIT OR Apache-2.0`, `#![forbid(unsafe_code)]`) for resizable, drag-and-drop dockable panels and tabs (`crates/ui/src/dock.rs`).
+  - Bidirectional `layout_to_tree` / `tree_to_layout` conversion collapsing single-child tab wrappers, running `simplify()` before saving on pointer release, and calling `layout.set` via `kiri-engine`.
+  - `SimplificationOptions` configured with `prune_single_child_tabs: true`, `all_panes_must_have_tabs: true`, `join_nested_linear_containers: true`, `flatten_tabs_in_tabs: true`.
+  - Searchable Settings window (`crates/ui/src/settings_window.rs`, `File -> Settings...` / `Ctrl+,`): `.title_bar(false)`, `.movable(false)` with slim `36 px` draggable header featuring a minimalist collapsible inline search icon + pill input (`Ctrl+F` toggles, `Escape` collapses search first then cancels), always re-centered on open (`center_dialog_pos`) and clamped inside viewport (`clamp_dialog_pos`), **live preview** on every click/drag (Theme, Editor theme, Accent, UI scale, Reset) with persistence ONLY on **`Apply`** (saves & stays open) or **`Done`** (saves & closes); closing with `×` or `Escape` reverts live preview to saved settings. Modern `48 px` bottom footer bar (`Reset` ghost left + `Unsaved` dot | `Apply` secondary outline + `Done` primary filled using `contrast_text_on`).
+  - **NLE studio Settings sidebar & aligned controls (`crates/ui/src/settings_window.rs` + `theme.rs`):** Recessed matte left category rail (`144 px` wide, `tokens.sidebar_bg()`, `1 px` right `tokens.border` hairline) with full-bleed `32 px` rows, borderless tonal active wash (`tokens.sidebar_active_bg()`), and a crisp `3 px × 16 px` rounded vertical accent indicator bar flush on the left edge (strictly incremental: only `Application` exists in Step 02). Open content pane anchored by a quiet `Application` heading strip + hairline, `item_spacing.y = 0` for clean rhythm with zero clipping/scrollbar at default size (`688 × 504 px`), 3-tone miniature UI preview chips (`canvas_bg` rail + `panel_header_bg` strip + `panel_bg` body) for all 4 `EditorTheme` tiles, fixed-height `26 px` recessed `keycap_bg` hex input well, and all controls (`Dark | Light | System`, `Editor theme`, swatches + hex, `UI scale` slider/readout/preset track) flush to one right spine.
+  - `About Kiri` dialog shares the exact same movable, always-centered slim frameless `draw_dialog_header` chrome.
+  - **Compact dropdown menus (`crates/ui/src/theme.rs` + `app.rs`):** `menu_config`, `menu_row_button` (fixed `MENU_WIDTH = 216 px`, `28 px` rows, optional icon, monospace keycap shortcut chips formatted with `format_compact_shortcut` so `Ctrl+Comma` renders as `Ctrl+,`), and `menu_divider` (`9 px` vertical zone).
+  - **Floating Island Panels workspace (`crates/ui/src/dock.rs`):** Dock panels sit on recessed `canvas_bg` with `WORKSPACE_GUTTER = 6 px` gutters and crisp `1 px` outer borders (`paint_island_borders`), **Framed Pill** active tabs (`panel_bg` fill + `1 px` border + accent icon + `galley_with_override_text_color`, no detached underline), full-rect background fill, horizontally & vertically centered empty states with muted icons, fitted 16:9 `Viewer` stage well with safe-frame corner ticks, and ultra-subtle non-interactive `Timeline` lane guide hairlines.
+  - **Kiri Theme Pack (`.agents/rules/03-ui.md` + `crates/ui/src/theme.rs`):** 4 studio `EditorTheme` palettes (`titanium`, `basalt`, `spruce`, `ink`), each with Dark + Light polarities (`menu_bg`, `menu_hover_bg`, `keycap_bg`, `control_bg`, `border_strong`, `error`, `contrast_text_on`), 6 studio accents (`Teal`, `Cobalt`, `Iris`, `Amber`, `Rose`, `Sage`), `widgets.active.fg_stroke` kept at `tokens.text_primary` (preventing `egui 0.38` `strong_text_color()` inversion), desktop `text_styles` scale (`Small: 11.5`, `Keycap: 11.0`, `Body: 13.5`, `Button: 13.0`, `Monospace: 12.5`, `Heading: 15.5`), `ThemePreference`, `zoom_with_keyboard = false`, and `set_zoom_factor`.
+  - `apps/kiri/src/main.rs` loads `Engine::with_settings_path(default_settings_path())`.
+  - Added `Icon::Settings`, `Icon::Search`, and `Icon::Close`.
 
 ## Built in Step 01
 - **Cargo workspace (`Cargo.toml`, `.gitignore`):** `edition = "2024"`, `resolver = "3"`, `rust-version = "1.95"`, `GPL-3.0-or-later`, workspace lints forbidding `unsafe_code` and denying `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`.
@@ -35,21 +61,32 @@
 - **Project rule update:** Updated `AGENTS.md` and `.agents/workflows/step.md` to require user approval before committing each step.
 
 ## Measured numbers (Windows 11 / MSVC, release build)
-- `kiri.exe`: `14,732,288` bytes (~14.05 MB)
-- `kiri-cli.exe`: `1,425,920` bytes (~1.36 MB)
-- `kiri.exe` settled idle RAM (`t=4s..7s`): `169.6 MB` (target `< 250 MB`)
-- `kiri.exe` settled idle CPU (`t=4s..7s`, 3s window): `0.0000 s` delta (~0%)
-- `cargo test`: 36 passed, 0 failed (`kiri`: 1, `kiri-cli`: 3 unit + 4 integration, `kiri-core`: 13, `kiri-engine`: 8, `kiri-render`: 2, `kiri-ui`: 5).
+- **Step 02:**
+  - `kiri.exe`: `15,305,216` bytes (~14.60 MB, `+572,928` bytes / `+0.55 MB` vs Step 01)
+  - `kiri-cli.exe`: `1,643,008` bytes (~1.57 MB, `+217,088` bytes / `+0.21 MB` vs Step 01)
+  - `kiri.exe` settled idle RAM (`t=5s..8s`): `178.1 MB` -> `178.1 MB` (target `< 250 MB`)
+  - `kiri.exe` settled idle CPU (`t=5s..8s`, 3s window): `0.0156 s` delta
+  - `cargo test`: 60 passed, 0 failed (`kiri`: 1, `kiri-cli`: 3 unit + 6 integration, `kiri-core`: 19, `kiri-engine`: 12, `kiri-render`: 2, `kiri-ui`: 17).
+  - Clean exit verified in both Dark and Light launches (`CloseMainWindow` + `WaitForExit(3000)` -> `True`).
+- **Step 01 baseline:**
+  - `kiri.exe`: `14,732,288` bytes (~14.05 MB); `kiri-cli.exe`: `1,425,920` bytes (~1.36 MB)
+  - `kiri.exe` settled idle RAM (`t=4s..7s`): `169.6 MB`; CPU delta (`3s`): `0.0000 s`
+  - `cargo test`: 36 passed, 0 failed.
 
 ## Known issues & unverified items
-- **Not verified on Linux:** Build, Wayland/X11 window open/close, and CI `apt-get` package list were not executed on Linux (no Rust toolchain installed in WSL `archlinux`, and `DISPLAY` is empty).
-- **Not verified visually by hand:** Interactive `1366x768` window resizing, menu interaction, and About dialog rendering were exercised in headless `egui` unit tests and process open/close smoke tests, not visually inspected on screen by the agent.
-- **Windows release stderr:** `apps/kiri` uses `windows_subsystem = "windows"` in release builds, so stderr logs/panics are only visible when launched with redirected stderr or in debug builds (a crash-log file can be added later if desired).
-- **Minor follow-ups deferred from Step 01 review:** `NEXT_PROJECT_SEQ` starts at `1` per process (CLI runs create `proj-1` unless overridden); `crates/render` uses a 4-byte push loop for empty frames (fine for Step 01, optimize if needed for large frames); `Icon::Info`/`Icon::Quit` are currently unused outside tests.
-- **No settings added** in Step 01.
+- **Not verified on Linux:** Build, Wayland/X11 window open/close, `$XDG_CONFIG_HOME` config loading, and system theme detection were not executed on Linux.
+- **Not verified visually by hand:** Interactive mouse drag-and-drop docking, divider resizing, dialog header dragging, `ThemeMode::System` live OS theme switching, and `960x540` at `200%` UI scale were verified via automated tests rather than live mouse interaction. Main workspace, hover-open `File` dropdown, Settings dialog (Dark with Iris accent, Dark with default Teal accent, Light with Teal accent, expanded inline search, and corrupt-file warning banner) were launched and visually inspected via real DPI-aware screenshots.
+- **CLI `batch --settings` partial persistence:** `settings.set` / `layout.set` inside a batch write immediately to `--settings` (unlike `--save` for project files, which writes only if all batch steps succeed).
+- **Windows release stderr:** `apps/kiri` uses `windows_subsystem = "windows"` in release builds, so stderr logs/panics are only visible when launched with redirected stderr or in debug builds.
+- **Minor follow-ups deferred from reviews:** `NEXT_PROJECT_SEQ` starts at `1` per process; `crates/render` uses a 4-byte push loop for empty frames; `Icon::Info`/`Icon::Quit` and Step 01 panel default/min width constants in `theme.rs` are only referenced in tests; `read_capped_bytes` maps `NotFound` to `EngineError::ProjectNotFound` even when called for settings/params files.
+- **Settings added in Step 02:** `theme` (`dark` / `light` / `system`), `editor_theme` (`titanium` / `basalt` / `spruce` / `ink`), `accent_color` (`#rrggbb`), `ui_scale` (`0.75..=2.0`), and dock `layout` (`LayoutNode`).
+- **Pre-existing dirty file:** `.agents/workflows/step.md` was already modified locally before Step 02 and should be excluded from the Step 02 commit unless intended.
 
 ## Decisions
+- Added `egui_tiles = { version = "0.19", default-features = false }` (only 1 crate added to `Cargo.lock`, `MIT OR Apache-2.0`, `#![forbid(unsafe_code)]`, `+0.63 MB` release binary delta) to provide reliable drag-and-drop docking, tabbing, and resizing for `K02.3`.
+- Stored layout as a framework-independent validated `LayoutNode` tree in `kiri-core` instead of enabling `egui_tiles`'s `serde` feature so `kiri-core`/`kiri-engine`/`kiri-cli` remain completely UI-free and headless.
+- Disabled `egui`'s built-in `zoom_with_keyboard` so `Ctrl+=`/`Ctrl+-`/`Ctrl+0` cannot silently drift from persisted `settings.ui_scale`.
 - Used `eframe`/`egui` `0.38.1` (`wgpu 30.0.2`), which requires `rust-version = "1.95"` and uses `eframe::App::ui`, `egui::Panel`, and `Context::set_style_of` / `set_theme`.
-- Built a minimal zero-dependency `args_os()` CLI parser in `kiri-cli` instead of `clap` to keep stdout strictly JSON and keep the CLI binary small (~1.36 MB).
-- Re-exported `kiri-core` protocol types from `kiri-engine` so `kiri-ui` and `kiri-cli` satisfy the strict layer boundary in `AGENTS.md`.
+- Built a minimal zero-dependency `args_os()` CLI parser in `kiri-cli` instead of `clap` to keep stdout strictly JSON and keep the CLI binary small (~1.56 MB).
+- Re-exported `kiri-core` protocol and settings types from `kiri-engine` so `kiri-ui` and `kiri-cli` satisfy the strict layer boundary in `AGENTS.md`.
 - Removed unused `kiri-media`, `kiri-audio`, and `kiri-ai` entries from `[workspace.dependencies]` (while keeping all three crates in `[workspace.members]`) until later steps wire them in, keeping builds warning-free.

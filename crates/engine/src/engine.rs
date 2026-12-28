@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiri_core::{
-    BatchResponse, BatchStep, BatchStepResult, CommandDescriptor, CommandResponse, DEFAULT_HEIGHT,
-    DEFAULT_WIDTH, FrameRate, PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary, Tick,
-    UndoStack,
+    AccentColor, BatchResponse, BatchStep, BatchStepResult, CommandDescriptor, CommandResponse,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, LayoutNode, PROJECT_SCHEMA_VERSION,
+    Project, ProjectId, ProjectSummary, Settings, ThemeMode, Tick, UndoStack,
 };
 use kiri_render::{FrameBuffer, render_empty_frame};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::commands::command_descriptors;
 use crate::error::EngineError;
+use crate::settings_storage::{load_settings_file, save_settings_file};
 use crate::storage::{load_project_file, save_project_file};
 
 /// Application display name.
@@ -66,19 +67,70 @@ impl FrameRenderSummary {
     }
 }
 
-/// Headless Kiri engine owning project state, undo history, and command dispatch.
+/// Headless Kiri engine owning project state, settings, undo history, and command dispatch.
 #[derive(Debug, Default)]
 pub struct Engine {
     project: Option<Project>,
     project_path: Option<PathBuf>,
     undo: UndoStack,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    settings_warning: Option<String>,
 }
 
 impl Engine {
-    /// Creates an empty headless engine with no open project.
+    /// Creates an empty headless engine with no open project and in-memory default settings.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a headless engine backed by a versioned settings file at `path`.
+    ///
+    /// If the file is missing, defaults are used silently. If the file is corrupt or invalid,
+    /// defaults are loaded without crashing and [`Self::settings_warning`] explains what happened.
+    #[must_use]
+    pub fn with_settings_path(path: PathBuf) -> Self {
+        let outcome = load_settings_file(&path);
+        Self {
+            project: None,
+            project_path: None,
+            undo: UndoStack::default(),
+            settings: outcome.settings,
+            settings_path: Some(path),
+            settings_warning: outcome.warning,
+        }
+    }
+
+    /// Returns the active application settings.
+    #[must_use]
+    pub const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Returns the configured settings file path, if any.
+    #[must_use]
+    pub fn settings_path(&self) -> Option<&Path> {
+        self.settings_path.as_deref()
+    }
+
+    /// Returns a human-readable warning if loading settings fell back to defaults.
+    #[must_use]
+    pub fn settings_warning(&self) -> Option<&str> {
+        self.settings_warning.as_deref()
+    }
+
+    /// Dismisses any pending settings load warning.
+    pub fn clear_settings_warning(&mut self) {
+        self.settings_warning = None;
+    }
+
+    /// Atomically persists current settings to `path`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if validation or writing fails.
+    pub fn save_settings(&self, path: &Path) -> Result<(), EngineError> {
+        save_settings_file(&self.settings, path)
     }
 
     /// Returns static application metadata used by both CLI and UI `About`.
@@ -201,6 +253,24 @@ impl Engine {
             "project.open" => self.cmd_project_open(params),
             "project.save" => self.cmd_project_save(params),
             "frame.render" => self.cmd_frame_render(params),
+            "settings.get" => {
+                ensure_no_extra_keys(params, &[])?;
+                to_json_value(&self.settings)
+            }
+            "settings.set" => self.cmd_settings_set(params),
+            "settings.reset" => {
+                ensure_no_extra_keys(params, &[])?;
+                self.cmd_settings_reset()
+            }
+            "layout.get" => {
+                ensure_no_extra_keys(params, &[])?;
+                to_json_value(&self.settings.layout)
+            }
+            "layout.set" => self.cmd_layout_set(params),
+            "layout.reset" => {
+                ensure_no_extra_keys(params, &[])?;
+                self.cmd_layout_reset()
+            }
             other => Err(EngineError::UnknownCommand(other.to_owned())),
         }
     }
@@ -379,6 +449,77 @@ impl Engine {
         let parsed: Params = parse_params(params)?;
         let frame = self.render_frame(Tick::from_raw(parsed.tick))?;
         to_json_value(&FrameRenderSummary::from_buffer(&frame))
+    }
+
+    fn cmd_settings_set(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            theme: Option<ThemeMode>,
+            editor_theme: Option<EditorTheme>,
+            accent_color: Option<String>,
+            ui_scale: Option<f32>,
+            layout: Option<LayoutNode>,
+        }
+        let parsed: Params = parse_params(params)?;
+        let mut next = self.settings.clone();
+
+        if let Some(theme) = parsed.theme {
+            next = next.with_theme(theme);
+        }
+        if let Some(editor_theme) = parsed.editor_theme {
+            next = next.with_editor_theme(editor_theme);
+        }
+        if let Some(accent_raw) = parsed.accent_color {
+            let accent = AccentColor::parse(&accent_raw)?;
+            next = next.with_accent_color(accent);
+        }
+        if let Some(ui_scale) = parsed.ui_scale {
+            next = next.with_ui_scale(ui_scale)?;
+        }
+        if let Some(layout) = parsed.layout {
+            next = next.with_layout(layout)?;
+        }
+
+        self.commit_settings(next)?;
+        to_json_value(&self.settings)
+    }
+
+    fn cmd_settings_reset(&mut self) -> Result<Value, EngineError> {
+        self.commit_settings(Settings::default())?;
+        to_json_value(&self.settings)
+    }
+
+    fn cmd_layout_set(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            layout: LayoutNode,
+        }
+        let parsed: Params = parse_params(params)?;
+        let next = self.settings.with_layout(parsed.layout)?;
+        self.commit_settings(next)?;
+        to_json_value(&self.settings.layout)
+    }
+
+    fn cmd_layout_reset(&mut self) -> Result<Value, EngineError> {
+        let next = self.settings.with_layout(LayoutNode::default_workspace())?;
+        self.commit_settings(next)?;
+        to_json_value(&self.settings.layout)
+    }
+
+    fn commit_settings(&mut self, next: Settings) -> Result<(), EngineError> {
+        next.validate()?;
+        if next == self.settings {
+            self.settings_warning = None;
+            return Ok(());
+        }
+        if let Some(path) = &self.settings_path {
+            save_settings_file(&next, path)?;
+        }
+        self.settings = next;
+        self.settings_warning = None;
+        Ok(())
     }
 }
 

@@ -14,11 +14,13 @@ pub enum CliAction {
         params_file: Option<PathBuf>,
         project_path: Option<PathBuf>,
         save_path: Option<PathBuf>,
+        settings_path: Option<PathBuf>,
     },
     Batch {
         source: BatchSource,
         project_path: Option<PathBuf>,
         save_path: Option<PathBuf>,
+        settings_path: Option<PathBuf>,
     },
 }
 
@@ -33,8 +35,8 @@ pub enum BatchSource {
 pub const USAGE: &str = "\
 Usage:
   kiri-cli list
-  kiri-cli run <command> [--params <json> | --params-file <path>] [--project <path>] [--save <path>]
-  kiri-cli batch <file | -> [--project <path>] [--save <path>]
+  kiri-cli run <command> [--params <json> | --params-file <path>] [--project <path>] [--save <path>] [--settings <path>]
+  kiri-cli batch <file | -> [--project <path>] [--save <path>] [--settings <path>]
 
 Help output is written to stderr so stdout stays strictly JSON.
 ";
@@ -89,6 +91,7 @@ fn parse_run(args: &[OsString]) -> Result<CliAction, String> {
     let mut params_file = None;
     let mut project_path = None;
     let mut save_path = None;
+    let mut settings_path = None;
     let mut i = 1_usize;
 
     while i < args.len() {
@@ -125,6 +128,12 @@ fn parse_run(args: &[OsString]) -> Result<CliAction, String> {
                 }
                 save_path = Some(PathBuf::from(take_os_value(args, &mut i, "--save")?));
             }
+            "--settings" => {
+                if settings_path.is_some() {
+                    return Err("duplicate option '--settings'".into());
+                }
+                settings_path = Some(PathBuf::from(take_os_value(args, &mut i, "--settings")?));
+            }
             other => return Err(format!("unknown option '{other}' for 'run'")),
         }
         i += 1;
@@ -136,6 +145,7 @@ fn parse_run(args: &[OsString]) -> Result<CliAction, String> {
         params_file,
         project_path,
         save_path,
+        settings_path,
     })
 }
 
@@ -160,6 +170,7 @@ fn parse_batch(args: &[OsString]) -> Result<CliAction, String> {
 
     let mut project_path = None;
     let mut save_path = None;
+    let mut settings_path = None;
     let mut i = 1_usize;
 
     while i < args.len() {
@@ -176,6 +187,12 @@ fn parse_batch(args: &[OsString]) -> Result<CliAction, String> {
                 }
                 save_path = Some(PathBuf::from(take_os_value(args, &mut i, "--save")?));
             }
+            "--settings" => {
+                if settings_path.is_some() {
+                    return Err("duplicate option '--settings'".into());
+                }
+                settings_path = Some(PathBuf::from(take_os_value(args, &mut i, "--settings")?));
+            }
             other => return Err(format!("unknown option '{other}' for 'batch'")),
         }
         i += 1;
@@ -185,6 +202,7 @@ fn parse_batch(args: &[OsString]) -> Result<CliAction, String> {
         source,
         project_path,
         save_path,
+        settings_path,
     })
 }
 
@@ -229,6 +247,7 @@ mod tests {
                 params_file: None,
                 project_path: None,
                 save_path: Some(PathBuf::from("out.kiri")),
+                settings_path: None,
             }
         );
         assert_eq!(
@@ -237,6 +256,18 @@ mod tests {
                 source: BatchSource::Stdin,
                 project_path: Some(PathBuf::from("in.kiri")),
                 save_path: None,
+                settings_path: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["run", "settings.get", "--settings", "s.json"])).unwrap(),
+            CliAction::Run {
+                command: "settings.get".into(),
+                params_json: None,
+                params_file: None,
+                project_path: None,
+                save_path: None,
+                settings_path: Some(PathBuf::from("s.json")),
             }
         );
     }

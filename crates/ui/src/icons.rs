@@ -19,6 +19,12 @@ pub enum Icon {
     Info,
     /// Quit exit glyph.
     Quit,
+    /// Settings gear glyph.
+    Settings,
+    /// Search magnifying glass glyph.
+    Search,
+    /// Close dialog `×` glyph.
+    Close,
 }
 
 /// Draws `icon` inside `rect` using crisp geometric strokes in `color`.
@@ -88,6 +94,30 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.68, 0.34), p(0.84, 0.50)], stroke);
             painter.line_segment([p(0.68, 0.66), p(0.84, 0.50)], stroke);
         }
+        Icon::Settings => {
+            let center = rect.center();
+            painter.circle_stroke(center, min_dim * 0.24, stroke);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [
+                        center + dir * (min_dim * 0.29),
+                        center + dir * (min_dim * 0.42),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Search => {
+            let lens_center = p(0.44, 0.44);
+            painter.circle_stroke(lens_center, min_dim * 0.24, stroke);
+            painter.line_segment([p(0.62, 0.62), p(0.84, 0.84)], stroke);
+        }
+        Icon::Close => {
+            painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
+            painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
+        }
     }
 }
 
@@ -116,6 +146,9 @@ mod tests {
             Icon::Timeline,
             Icon::Info,
             Icon::Quit,
+            Icon::Settings,
+            Icon::Search,
+            Icon::Close,
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in all {

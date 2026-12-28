@@ -36,6 +36,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "x11", "wayland"] }
 egui = "0.38"
+# K02.3: MIT/Apache-2.0, #![forbid(unsafe_code)] dockable/resizable panel tree.
+egui_tiles = { version = "0.19", default-features = false }
 
 kiri-core = { path = "crates/core" }
 kiri-render = { path = "crates/render" }

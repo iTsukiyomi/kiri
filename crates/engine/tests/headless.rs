@@ -209,3 +209,161 @@ fn noop_rename_does_not_bump_revision_or_push_undo() {
     assert_eq!(data["revision"], 0);
     assert_eq!(data["can_undo"], false);
 }
+
+#[test]
+fn settings_persist_across_restart_and_reset() {
+    let dir = temp_dir("settings-persist");
+    let settings_path = dir.join("config").join("settings.json");
+
+    let mut engine = Engine::with_settings_path(settings_path.clone());
+    assert!(engine.settings_warning().is_none());
+
+    let updated = engine.execute_envelope(
+        "settings.set",
+        &json!({
+            "theme": "light",
+            "editor_theme": "basalt",
+            "accent_color": "#3B82F6",
+            "ui_scale": 1.25
+        }),
+    );
+    assert!(updated.ok, "settings.set failed: {:?}", updated.error);
+    let data = updated.data.unwrap();
+    assert_eq!(data["schema_version"], 1);
+    assert_eq!(data["theme"], "light");
+    assert_eq!(data["editor_theme"], "basalt");
+    assert_eq!(data["accent_color"], "#3b82f6");
+    assert_eq!(data["ui_scale"], 1.25);
+
+    // No stray temp files should remain after atomic save.
+    let entries: Vec<_> = fs::read_dir(settings_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
+
+    // Simulate restart with a fresh engine pointing at the same file.
+    let mut restarted = Engine::with_settings_path(settings_path.clone());
+    assert!(restarted.settings_warning().is_none());
+    let loaded = restarted.execute_envelope("settings.get", &json!({}));
+    assert!(loaded.ok);
+    let loaded_data = loaded.data.unwrap();
+    assert_eq!(loaded_data["theme"], "light");
+    assert_eq!(loaded_data["accent_color"], "#3b82f6");
+    assert_eq!(loaded_data["ui_scale"], 1.25);
+
+    // Reset restores defaults and persists.
+    let reset = restarted.execute_envelope("settings.reset", &json!({}));
+    assert!(reset.ok);
+    let reset_data = reset.data.unwrap();
+    assert_eq!(reset_data["theme"], "dark");
+    assert_eq!(reset_data["accent_color"], "#35b5b0");
+    assert_eq!(reset_data["ui_scale"], 1.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_oversized_and_wrong_version_settings_fall_back_to_defaults() {
+    let dir = temp_dir("settings-corrupt");
+
+    let cases: [(&str, &str); 3] = [
+        ("corrupt.json", "{ broken json"),
+        (
+            "wrong_version.json",
+            r##"{"schema_version":99,"theme":"light","accent_color":"#35b5b0","ui_scale":1.0,"layout":{"kind":"pane","panel":"viewer"}}"##,
+        ),
+        (
+            "invalid_scale.json",
+            r##"{"schema_version":1,"theme":"dark","accent_color":"#35b5b0","ui_scale":9.0,"layout":{"kind":"pane","panel":"viewer"}}"##,
+        ),
+    ];
+
+    for (name, content) in cases {
+        let path = dir.join(name);
+        fs::write(&path, content).unwrap();
+        let engine = Engine::with_settings_path(path.clone());
+        assert!(
+            engine.settings_warning().is_some(),
+            "expected warning for {name}"
+        );
+        assert_eq!(engine.settings().theme, kiri_engine::ThemeMode::Dark);
+        assert_eq!(engine.settings().accent_color.as_str(), "#35b5b0");
+        assert!((engine.settings().ui_scale - 1.0).abs() < f32::EPSILON);
+        // Corrupt file must not be silently overwritten on load.
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+
+    let huge = dir.join("huge.json");
+    let file = fs::File::create(&huge).unwrap();
+    file.set_len(kiri_engine::MAX_SETTINGS_FILE_BYTES + 1)
+        .unwrap();
+    drop(file);
+    let engine = Engine::with_settings_path(huge);
+    assert!(engine.settings_warning().is_some());
+    assert_eq!(engine.settings().theme, kiri_engine::ThemeMode::Dark);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn layout_commands_validate_persist_and_reset() {
+    let dir = temp_dir("layout");
+    let path = dir.join("settings.json");
+
+    let custom_layout = json!({
+        "kind": "tabs",
+        "active": 1,
+        "children": [
+            { "kind": "pane", "panel": "media" },
+            { "kind": "pane", "panel": "viewer" },
+            { "kind": "pane", "panel": "inspector" },
+            { "kind": "pane", "panel": "timeline" }
+        ]
+    });
+
+    let mut engine = Engine::with_settings_path(path.clone());
+    let set = engine.execute_envelope("layout.set", &json!({ "layout": custom_layout }));
+    assert!(set.ok, "layout.set failed: {:?}", set.error);
+
+    let restarted = Engine::with_settings_path(path.clone());
+    let got = serde_json::to_value(&restarted.settings().layout).unwrap();
+    assert_eq!(got, custom_layout);
+
+    // Invalid layout (missing panel) must be rejected without mutating saved state.
+    let bad = engine.execute_envelope(
+        "layout.set",
+        &json!({ "layout": { "kind": "pane", "panel": "viewer" } }),
+    );
+    assert!(!bad.ok);
+    assert_eq!(bad.error.unwrap().code, ErrorCode::ValidationError);
+    assert_eq!(
+        serde_json::to_value(&engine.settings().layout).unwrap(),
+        custom_layout
+    );
+
+    let reset = engine.execute_envelope("layout.reset", &json!({}));
+    assert!(reset.ok);
+    assert_eq!(
+        engine.settings().layout,
+        kiri_engine::LayoutNode::default_workspace()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_set_validates_atomically_on_invalid_params() {
+    let mut engine = Engine::new();
+    let bad = engine.execute_envelope(
+        "settings.set",
+        &json!({
+            "theme": "light",
+            "accent_color": "not-a-color"
+        }),
+    );
+    assert!(!bad.ok);
+    assert_eq!(bad.error.unwrap().code, ErrorCode::ValidationError);
+    // Theme must remain unchanged because the command failed validation.
+    assert_eq!(engine.settings().theme, kiri_engine::ThemeMode::Dark);
+}

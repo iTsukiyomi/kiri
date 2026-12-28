@@ -1,0 +1,18 @@
+[package]
+name = "kiri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kiri native desktop video editor."
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+kiri-engine.workspace = true
+kiri-ui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

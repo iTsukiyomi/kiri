@@ -1,0 +1,10 @@
+[package]
+name = "kiri-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Audio mixer and DSP boundary for Kiri."
+
+[lints]
+workspace = true

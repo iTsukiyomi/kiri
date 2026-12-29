@@ -4,9 +4,12 @@
 //! all queries and mutations go through [`kiri_engine::Engine`].
 
 pub mod app;
+pub mod command_palette;
 pub mod dock;
+pub mod history_panel;
 pub mod icons;
 pub mod settings_window;
+pub mod shortcuts;
 pub mod theme;
 
 pub use app::KiriApp;

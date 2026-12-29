@@ -48,4 +48,8 @@ pub enum CoreError {
     /// A workspace panel layout failed validation.
     #[error("invalid layout: {0}")]
     InvalidLayout(String),
+
+    /// A keyboard shortcut string or override map failed validation.
+    #[error("invalid shortcut: {0}")]
+    InvalidShortcut(String),
 }

@@ -5,8 +5,9 @@ use egui_tiles::{
     Behavior, Container, EditAction, Linear, LinearDir, SimplificationOptions, TabState, Tabs,
     Tile, TileId, Tiles, Tree, UiResponse,
 };
-use kiri_engine::{LayoutAxis, LayoutNode, PanelId};
+use kiri_engine::{HistorySnapshot, LayoutAxis, LayoutNode, PanelId};
 
+use crate::history_panel::{HistoryPanelAction, draw_history_panel};
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{
     FONT_SIZE_BODY, FONT_SIZE_SMALL, RADIUS_MEDIUM, SPACE_0_5, SPACE_2, TAB_BAR_HEIGHT,
@@ -166,15 +167,19 @@ fn extract_node(tiles: &Tiles<PanelId>, tile_id: TileId) -> Option<LayoutNode> {
 /// Visual and interaction behavior for Kiri's floating island dock panels.
 pub struct KiriTileBehavior<'a> {
     pub tokens: &'a ThemeTokens,
+    pub history: &'a HistorySnapshot,
+    pub history_action: HistoryPanelAction,
     pub layout_edited: bool,
 }
 
 impl<'a> KiriTileBehavior<'a> {
-    /// Creates a new behavior using the active theme tokens.
+    /// Creates a new behavior using the active theme tokens and history snapshot.
     #[must_use]
-    pub const fn new(tokens: &'a ThemeTokens) -> Self {
+    pub const fn new(tokens: &'a ThemeTokens, history: &'a HistorySnapshot) -> Self {
         Self {
             tokens,
+            history,
+            history_action: HistoryPanelAction::None,
             layout_edited: false,
         }
     }
@@ -332,6 +337,7 @@ fn panel_icon(panel: PanelId) -> Icon {
         PanelId::Media => Icon::Media,
         PanelId::Viewer => Icon::Viewer,
         PanelId::Inspector => Icon::Inspector,
+        PanelId::History => Icon::History,
         PanelId::Timeline => Icon::Timeline,
     }
 }
@@ -357,6 +363,12 @@ impl Behavior<PanelId> for KiriTileBehavior<'_> {
                     "Nothing selected",
                     "Select a clip or item to view its properties here.",
                 );
+            }
+            PanelId::History => {
+                let action = draw_history_panel(ui, full_rect, self.history, self.tokens);
+                if action != HistoryPanelAction::None {
+                    self.history_action = action;
+                }
             }
             PanelId::Timeline => {
                 self.paint_timeline_guides(ui.painter(), full_rect);
@@ -598,6 +610,9 @@ mod tests {
                     panel: PanelId::Inspector,
                 },
                 LayoutNode::Pane {
+                    panel: PanelId::History,
+                },
+                LayoutNode::Pane {
                     panel: PanelId::Timeline,
                 },
             ],
@@ -613,9 +628,11 @@ mod tests {
         let media = tiles.insert_pane(PanelId::Media);
         let viewer = tiles.insert_pane(PanelId::Viewer);
         let inspector = tiles.insert_pane(PanelId::Inspector);
+        let history = tiles.insert_pane(PanelId::History);
         let timeline = tiles.insert_pane(PanelId::Timeline);
         let media_tab = tiles.insert_tab_tile(vec![media]);
-        let root = tiles.insert_horizontal_tile(vec![media_tab, viewer, inspector, timeline]);
+        let root =
+            tiles.insert_horizontal_tile(vec![media_tab, viewer, inspector, history, timeline]);
         let tree = Tree::new(dock_tree_id(), root, tiles);
 
         let layout = tree_to_layout(&tree).unwrap();

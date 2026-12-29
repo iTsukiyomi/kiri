@@ -1,19 +1,21 @@
-//! Stateful headless engine coordinating `kiri-core`, `kiri-render`, and storage.
+//! Stateful headless engine coordinating `kiri-core`, `kiri-render`, command registry, and storage.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiri_core::{
     AccentColor, BatchResponse, BatchStep, BatchStepResult, CommandDescriptor, CommandResponse,
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, LayoutNode, PROJECT_SCHEMA_VERSION,
-    Project, ProjectId, ProjectSummary, Settings, ThemeMode, Tick, UndoStack,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, HistorySnapshot, KeyBinding, LayoutNode,
+    PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary, Settings, ShortcutConflict,
+    ThemeMode, Tick, UndoStack, default_keymap, find_conflicts, resolve_keymap,
 };
 use kiri_render::{FrameBuffer, render_empty_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::command_descriptors;
 use crate::error::EngineError;
+use crate::registry::CommandRegistry;
 use crate::settings_storage::{load_settings_file, save_settings_file};
 use crate::storage::{load_project_file, save_project_file};
 
@@ -67,15 +69,49 @@ impl FrameRenderSummary {
     }
 }
 
-/// Headless Kiri engine owning project state, settings, undo history, and command dispatch.
-#[derive(Debug, Default)]
+/// Effective keyboard shortcut entry returned by `shortcuts.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutEntry {
+    pub command_id: String,
+    pub title: String,
+    pub category: String,
+    pub default_binding: Option<String>,
+    pub binding: Option<String>,
+    pub is_overridden: bool,
+    pub conflicts_with: Vec<String>,
+}
+
+/// Full effective shortcut table and active conflict report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsSnapshot {
+    pub shortcuts: Vec<ShortcutEntry>,
+    pub conflicts: Vec<ShortcutConflict>,
+}
+
+/// Headless Kiri engine owning project state, settings, undo history, and command registry.
+#[derive(Debug)]
 pub struct Engine {
+    registry: CommandRegistry,
     project: Option<Project>,
     project_path: Option<PathBuf>,
     undo: UndoStack,
     settings: Settings,
     settings_path: Option<PathBuf>,
     settings_warning: Option<String>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            registry: CommandRegistry::new(),
+            project: None,
+            project_path: None,
+            undo: UndoStack::new(),
+            settings: Settings::default(),
+            settings_path: None,
+            settings_warning: None,
+        }
+    }
 }
 
 impl Engine {
@@ -93,13 +129,20 @@ impl Engine {
     pub fn with_settings_path(path: PathBuf) -> Self {
         let outcome = load_settings_file(&path);
         Self {
+            registry: CommandRegistry::new(),
             project: None,
             project_path: None,
-            undo: UndoStack::default(),
+            undo: UndoStack::new(),
             settings: outcome.settings,
             settings_path: Some(path),
             settings_warning: outcome.warning,
         }
+    }
+
+    /// Returns a reference to the command registry.
+    #[must_use]
+    pub const fn registry(&self) -> &CommandRegistry {
+        &self.registry
     }
 
     /// Returns the active application settings.
@@ -148,7 +191,70 @@ impl Engine {
     /// Lists all registered commands and their JSON schemas.
     #[must_use]
     pub fn list_commands(&self) -> Vec<CommandDescriptor> {
-        command_descriptors()
+        self.registry.list()
+    }
+
+    /// Returns the current undo/redo history snapshot.
+    #[must_use]
+    pub fn history_snapshot(&self) -> HistorySnapshot {
+        self.undo.snapshot()
+    }
+
+    /// Returns the resolved effective shortcut map (`command_id -> KeyBinding`).
+    #[must_use]
+    pub fn effective_keymap(&self) -> BTreeMap<String, KeyBinding> {
+        resolve_keymap(&self.settings.shortcuts)
+    }
+
+    /// Computes the full shortcut table (defaults, effective bindings, overrides, and conflicts).
+    #[must_use]
+    pub fn shortcuts_snapshot(&self) -> ShortcutsSnapshot {
+        let defaults = default_keymap();
+        let effective = resolve_keymap(&self.settings.shortcuts);
+        let conflicts = find_conflicts(&effective);
+
+        let mut conflict_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for conflict in &conflicts {
+            for cmd_id in &conflict.command_ids {
+                let others: Vec<String> = conflict
+                    .command_ids
+                    .iter()
+                    .filter(|other| *other != cmd_id)
+                    .cloned()
+                    .collect();
+                conflict_map.insert(cmd_id.clone(), others);
+            }
+        }
+
+        let mut shortcuts = Vec::new();
+        for desc in self.registry.list() {
+            let default_binding = defaults.get(&desc.id).map(KeyBinding::canonical_string);
+            let binding = effective.get(&desc.id).map(KeyBinding::canonical_string);
+            let is_overridden = self.settings.shortcuts.contains_key(&desc.id);
+            let conflicts_with = conflict_map.remove(&desc.id).unwrap_or_default();
+
+            // Show commands that have a default shortcut, an override, or are directly interactive UI/edit actions.
+            if default_binding.is_some()
+                || is_overridden
+                || desc.id == "ui.history"
+                || desc.id == "project.rename"
+            {
+                shortcuts.push(ShortcutEntry {
+                    command_id: desc.id,
+                    title: desc.title,
+                    category: desc.category,
+                    default_binding,
+                    binding,
+                    is_overridden,
+                    conflicts_with,
+                });
+            }
+        }
+
+        ShortcutsSnapshot {
+            shortcuts,
+            conflicts,
+        }
     }
 
     /// Returns the currently open project, if any.
@@ -172,7 +278,7 @@ impl Engine {
         Ok(project.summary(self.undo.can_undo(), self.undo.can_redo()))
     }
 
-    /// Creates a new empty project and resets undo history.
+    /// Creates a new empty project and resets undo history to its initial state.
     ///
     /// # Errors
     /// Returns [`EngineError`] if any project parameter is invalid.
@@ -187,9 +293,13 @@ impl Engine {
         let id = ProjectId::parse(format!("proj-{seq}"))?;
         let project = Project::new(id, name, width, height, frame_rate)?;
         let summary = project.summary(false, false);
+        self.undo.reset_to(
+            "project.new",
+            &format!("Create \"{}\"", project.name),
+            project.clone(),
+        );
         self.project = Some(project);
         self.project_path = None;
-        self.undo.clear();
         Ok(summary)
     }
 
@@ -200,9 +310,13 @@ impl Engine {
     pub fn open_project(&mut self, path: &Path) -> Result<ProjectSummary, EngineError> {
         let project = load_project_file(path)?;
         let summary = project.summary(false, false);
+        self.undo.reset_to(
+            "project.open",
+            &format!("Open \"{}\"", project.name),
+            project.clone(),
+        );
         self.project = Some(project);
         self.project_path = Some(path.to_path_buf());
-        self.undo.clear();
         Ok(summary)
     }
 
@@ -226,53 +340,13 @@ impl Engine {
         Ok(render_empty_frame(project, tick)?)
     }
 
-    /// Executes a registered command by ID with JSON parameters.
+    /// Executes a registered command by ID with JSON parameters via [`CommandRegistry`].
     ///
     /// # Errors
-    /// Returns [`EngineError`] on unknown command, invalid parameters, or runtime failure.
+    /// Returns [`EngineError`] on unknown command, UI-only command, invalid params, or runtime failure.
     pub fn execute(&mut self, command_id: &str, params: &Value) -> Result<Value, EngineError> {
-        match command_id {
-            "app.info" => {
-                ensure_no_extra_keys(params, &[])?;
-                to_json_value(&Self::app_info())
-            }
-            "project.new" => self.cmd_project_new(params),
-            "project.info" => {
-                ensure_no_extra_keys(params, &[])?;
-                to_json_value(&self.project_summary()?)
-            }
-            "project.rename" => self.cmd_project_rename(params),
-            "project.undo" => {
-                ensure_no_extra_keys(params, &[])?;
-                self.cmd_project_undo()
-            }
-            "project.redo" => {
-                ensure_no_extra_keys(params, &[])?;
-                self.cmd_project_redo()
-            }
-            "project.open" => self.cmd_project_open(params),
-            "project.save" => self.cmd_project_save(params),
-            "frame.render" => self.cmd_frame_render(params),
-            "settings.get" => {
-                ensure_no_extra_keys(params, &[])?;
-                to_json_value(&self.settings)
-            }
-            "settings.set" => self.cmd_settings_set(params),
-            "settings.reset" => {
-                ensure_no_extra_keys(params, &[])?;
-                self.cmd_settings_reset()
-            }
-            "layout.get" => {
-                ensure_no_extra_keys(params, &[])?;
-                to_json_value(&self.settings.layout)
-            }
-            "layout.set" => self.cmd_layout_set(params),
-            "layout.reset" => {
-                ensure_no_extra_keys(params, &[])?;
-                self.cmd_layout_reset()
-            }
-            other => Err(EngineError::UnknownCommand(other.to_owned())),
-        }
+        let registry = self.registry.clone();
+        registry.dispatch(self, command_id, params)
     }
 
     /// Executes a command and wraps the result in a structured [`CommandResponse`].
@@ -330,7 +404,12 @@ impl Engine {
         }
     }
 
-    fn cmd_project_new(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_app_info(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&Self::app_info())
+    }
+
+    pub(crate) fn dispatch_project_new(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -350,7 +429,12 @@ impl Engine {
         to_json_value(&summary)
     }
 
-    fn cmd_project_rename(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_project_info(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&self.project_summary()?)
+    }
+
+    pub(crate) fn dispatch_project_rename(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -362,56 +446,48 @@ impl Engine {
             return to_json_value(&self.project_summary()?);
         }
         let updated = current.with_name(&parsed.name)?;
-        self.undo.record(current.clone());
+        self.undo.push(
+            "project.rename",
+            &format!("Rename to \"{}\"", updated.name),
+            updated.clone(),
+        );
         self.project = Some(updated);
         to_json_value(&self.project_summary()?)
     }
 
-    fn cmd_project_undo(&mut self) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_project_undo(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
         if self.project.is_none() {
             return Err(EngineError::NoProjectOpen);
         }
-        let applied = if self.undo.can_undo() {
-            let Some(current) = self.project.clone() else {
-                return Err(EngineError::NoProjectOpen);
-            };
-            match self.undo.undo(current) {
-                Some(previous) => {
-                    self.project = Some(previous);
-                    true
-                }
-                None => false,
+        let applied = match self.undo.undo() {
+            Some(previous) => {
+                self.project = Some(previous);
+                true
             }
-        } else {
-            false
+            None => false,
         };
         let summary = self.project_summary()?;
         Ok(json!({ "applied": applied, "project": summary }))
     }
 
-    fn cmd_project_redo(&mut self) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_project_redo(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
         if self.project.is_none() {
             return Err(EngineError::NoProjectOpen);
         }
-        let applied = if self.undo.can_redo() {
-            let Some(current) = self.project.clone() else {
-                return Err(EngineError::NoProjectOpen);
-            };
-            match self.undo.redo(current) {
-                Some(next) => {
-                    self.project = Some(next);
-                    true
-                }
-                None => false,
+        let applied = match self.undo.redo() {
+            Some(next) => {
+                self.project = Some(next);
+                true
             }
-        } else {
-            false
+            None => false,
         };
         let summary = self.project_summary()?;
         Ok(json!({ "applied": applied, "project": summary }))
     }
 
-    fn cmd_project_open(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_project_open(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -425,7 +501,7 @@ impl Engine {
         to_json_value(&summary)
     }
 
-    fn cmd_project_save(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_project_save(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -439,7 +515,36 @@ impl Engine {
         Ok(json!({ "path": parsed.path, "project": summary }))
     }
 
-    fn cmd_frame_render(&self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_history_list(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&self.undo.snapshot())
+    }
+
+    pub(crate) fn dispatch_history_jump(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            index: usize,
+        }
+        let parsed: Params = parse_params(params)?;
+        if self.project.is_none() {
+            return Err(EngineError::NoProjectOpen);
+        }
+        let Some(target) = self.undo.jump_to(parsed.index) else {
+            let total = self.undo.snapshot().total_steps;
+            return Err(EngineError::InvalidParams(format!(
+                "history index {} is out of bounds for {total} entries",
+                parsed.index
+            )));
+        };
+        self.project = Some(target);
+        Ok(json!({
+            "project": self.project_summary()?,
+            "history": self.undo.snapshot()
+        }))
+    }
+
+    pub(crate) fn dispatch_frame_render(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -451,7 +556,12 @@ impl Engine {
         to_json_value(&FrameRenderSummary::from_buffer(&frame))
     }
 
-    fn cmd_settings_set(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_settings_get(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&self.settings)
+    }
+
+    pub(crate) fn dispatch_settings_set(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -460,6 +570,7 @@ impl Engine {
             accent_color: Option<String>,
             ui_scale: Option<f32>,
             layout: Option<LayoutNode>,
+            shortcuts: Option<BTreeMap<String, Option<String>>>,
         }
         let parsed: Params = parse_params(params)?;
         let mut next = self.settings.clone();
@@ -480,17 +591,26 @@ impl Engine {
         if let Some(layout) = parsed.layout {
             next = next.with_layout(layout)?;
         }
+        if let Some(shortcuts) = parsed.shortcuts {
+            next = next.with_shortcuts(shortcuts)?;
+        }
 
         self.commit_settings(next)?;
         to_json_value(&self.settings)
     }
 
-    fn cmd_settings_reset(&mut self) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_settings_reset(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
         self.commit_settings(Settings::default())?;
         to_json_value(&self.settings)
     }
 
-    fn cmd_layout_set(&mut self, params: &Value) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_layout_get(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&self.settings.layout)
+    }
+
+    pub(crate) fn dispatch_layout_set(&mut self, params: &Value) -> Result<Value, EngineError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
@@ -502,10 +622,83 @@ impl Engine {
         to_json_value(&self.settings.layout)
     }
 
-    fn cmd_layout_reset(&mut self) -> Result<Value, EngineError> {
+    pub(crate) fn dispatch_layout_reset(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
         let next = self.settings.with_layout(LayoutNode::default_workspace())?;
         self.commit_settings(next)?;
         to_json_value(&self.settings.layout)
+    }
+
+    pub(crate) fn dispatch_shortcuts_list(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        to_json_value(&self.shortcuts_snapshot())
+    }
+
+    pub(crate) fn dispatch_shortcuts_set(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            command_id: String,
+            binding: Option<String>,
+        }
+        let parsed: Params = parse_params(params)?;
+        if !self.registry.contains(&parsed.command_id) {
+            return Err(EngineError::UnknownCommand(parsed.command_id));
+        }
+
+        let mut next_overrides = self.settings.shortcuts.clone();
+        let defaults = default_keymap();
+        match parsed.binding {
+            None => {
+                if defaults.contains_key(&parsed.command_id) {
+                    next_overrides.insert(parsed.command_id, None);
+                } else {
+                    next_overrides.remove(&parsed.command_id);
+                }
+            }
+            Some(raw) => {
+                let normalized = KeyBinding::parse(&raw)?.canonical_string();
+                let matches_default = defaults
+                    .get(&parsed.command_id)
+                    .is_some_and(|d| d.canonical_string() == normalized);
+                if matches_default {
+                    next_overrides.remove(&parsed.command_id);
+                } else {
+                    next_overrides.insert(parsed.command_id, Some(normalized));
+                }
+            }
+        }
+
+        let next = self.settings.with_shortcuts(next_overrides)?;
+        self.commit_settings(next)?;
+        to_json_value(&self.shortcuts_snapshot())
+    }
+
+    pub(crate) fn dispatch_shortcuts_reset(
+        &mut self,
+        params: &Value,
+    ) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            command_id: Option<String>,
+        }
+        let parsed: Params = parse_params(params)?;
+        let mut next_overrides = self.settings.shortcuts.clone();
+        match parsed.command_id {
+            None => {
+                next_overrides.clear();
+            }
+            Some(cmd_id) => {
+                if !self.registry.contains(&cmd_id) {
+                    return Err(EngineError::UnknownCommand(cmd_id));
+                }
+                next_overrides.remove(&cmd_id);
+            }
+        }
+        let next = self.settings.with_shortcuts(next_overrides)?;
+        self.commit_settings(next)?;
+        to_json_value(&self.shortcuts_snapshot())
     }
 
     fn commit_settings(&mut self, next: Settings) -> Result<(), EngineError> {

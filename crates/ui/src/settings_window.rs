@@ -1,14 +1,18 @@
 //! Movable, always-centered Settings window with live preview, minimalist header search,
 //! and a modern `Reset | Apply | Done` footer bar.
 
+use std::collections::BTreeMap;
+
 use egui::{Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, StrokeKind, Vec2};
 use kiri_engine::{
-    AccentColor, DEFAULT_ACCENT_HEX, EditorTheme, MAX_UI_SCALE, MIN_UI_SCALE, Settings, ThemeMode,
+    AccentColor, CommandDescriptor, DEFAULT_ACCENT_HEX, EditorTheme, MAX_UI_SCALE, MIN_UI_SCALE,
+    Settings, ThemeMode, default_keymap, find_conflicts, resolve_keymap,
 };
 
 use crate::icons::{Icon, icon_widget, paint_icon};
+use crate::shortcuts::{CaptureResult, capture_shortcut_event, format_binding};
 use crate::theme::{
-    ACCENT_PRESETS, DIALOG_FOOTER_HEIGHT, DIALOG_HEADER_HEIGHT, FONT_SIZE_BODY,
+    ACCENT_PRESETS, DIALOG_FOOTER_HEIGHT, DIALOG_HEADER_HEIGHT, FONT_SIZE_BODY, FONT_SIZE_KEYCAP,
     FONT_SIZE_MONOSPACE, FONT_SIZE_SMALL, RADIUS_DIALOG, RADIUS_MEDIUM, RADIUS_SMALL, SPACE_0_5,
     SPACE_1, SPACE_1_5, SPACE_2, ThemeTokens, center_dialog_pos, clamp_dialog_pos,
     contrast_text_on, dialog_frame, paint_swatch_ring,
@@ -24,17 +28,19 @@ const SETTINGS_SIDEBAR_ROW_HEIGHT: f32 = 32.0;
 pub enum SettingsCategory {
     #[default]
     Application,
+    Shortcuts,
 }
 
 impl SettingsCategory {
     /// All currently implemented categories in sidebar order.
-    pub const ALL: [Self; 1] = [Self::Application];
+    pub const ALL: [Self; 2] = [Self::Application, Self::Shortcuts];
 
     /// Display label in the sidebar.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Application => "Application",
+            Self::Shortcuts => "Shortcuts",
         }
     }
 
@@ -43,6 +49,7 @@ impl SettingsCategory {
     pub const fn icon(self) -> Icon {
         match self {
             Self::Application => Icon::Settings,
+            Self::Shortcuts => Icon::Keyboard,
         }
     }
 }
@@ -71,6 +78,8 @@ pub struct SettingsWindowState {
     pub hex_input: String,
     pub hex_error: Option<String>,
     pub focus_search_next_frame: bool,
+    /// Command ID currently waiting for a key combination press.
+    pub recording_shortcut: Option<String>,
 }
 
 impl Default for SettingsWindowState {
@@ -87,6 +96,7 @@ impl Default for SettingsWindowState {
             hex_input,
             hex_error: None,
             focus_search_next_frame: false,
+            recording_shortcut: None,
         }
     }
 }
@@ -103,6 +113,13 @@ impl SettingsWindowState {
         self.hex_input = settings.accent_color.as_str().to_owned();
         self.hex_error = None;
         self.focus_search_next_frame = false;
+        self.recording_shortcut = None;
+    }
+
+    /// Returns whether the shortcut recorder is actively waiting for key input.
+    #[must_use]
+    pub const fn is_recording_shortcut(&self) -> bool {
+        self.recording_shortcut.is_some()
     }
 
     /// Synchronizes draft fields from saved `settings` after Apply or external change.
@@ -110,6 +127,7 @@ impl SettingsWindowState {
         self.draft = settings.clone();
         self.hex_input = settings.accent_color.as_str().to_owned();
         self.hex_error = None;
+        self.recording_shortcut = None;
     }
 
     /// Returns whether the draft differs from the currently saved `saved` settings.
@@ -119,6 +137,7 @@ impl SettingsWindowState {
             || self.draft.editor_theme != saved.editor_theme
             || self.draft.accent_color != saved.accent_color
             || (self.draft.ui_scale - saved.ui_scale).abs() > 0.001
+            || self.draft.shortcuts != saved.shortcuts
     }
 
     /// Returns whether the draft matches factory appearance defaults.
@@ -155,6 +174,11 @@ impl SettingsWindowState {
                 serde_json::json!((self.draft.ui_scale * 20.0).round() / 20.0),
             );
         }
+        if self.draft.shortcuts != saved.shortcuts
+            && let Ok(val) = serde_json::to_value(&self.draft.shortcuts)
+        {
+            map.insert("shortcuts".into(), val);
+        }
         if map.is_empty() {
             None
         } else {
@@ -184,6 +208,7 @@ pub fn draw_settings_window(
     ui: &mut egui::Ui,
     state: &mut SettingsWindowState,
     saved: &Settings,
+    commands: &[CommandDescriptor],
     warning: Option<&str>,
     tokens: &ThemeTokens,
 ) -> SettingsActions {
@@ -192,21 +217,47 @@ pub fn draw_settings_window(
         return actions;
     }
 
-    // Ctrl+F expands inline search inside the Settings header.
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-        state.search_open = true;
-        state.focus_search_next_frame = true;
-    }
+    // Active shortcut capture intercepts key events before global Ctrl+F / Escape handling.
+    if let Some(target_cmd) = state.recording_shortcut.clone() {
+        let result = ui.input(|i| capture_shortcut_event(&i.events));
+        match result {
+            CaptureResult::None => {}
+            CaptureResult::Cancel => {
+                state.recording_shortcut = None;
+                let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            }
+            CaptureResult::Captured(binding) => {
+                let defaults = default_keymap();
+                let normalized = binding.canonical_string();
+                let matches_default = defaults
+                    .get(&target_cmd)
+                    .is_some_and(|d| d.canonical_string() == normalized);
+                if matches_default {
+                    state.draft.shortcuts.remove(&target_cmd);
+                } else {
+                    state.draft.shortcuts.insert(target_cmd, Some(normalized));
+                }
+                state.recording_shortcut = None;
+                ui.input_mut(|i| i.events.clear());
+            }
+        }
+    } else {
+        // Ctrl+F expands inline search inside the Settings header.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            state.search_open = true;
+            state.focus_search_next_frame = true;
+        }
 
-    // Escape collapses active search first; pressing Escape again cancels & closes Settings.
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-        if state.search_open {
-            state.search_open = false;
-            state.search.clear();
-        } else {
-            state.open = false;
-            actions.cancelled = true;
-            return actions;
+        // Escape collapses active search first; pressing Escape again cancels & closes Settings.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if state.search_open {
+                state.search_open = false;
+                state.search.clear();
+            } else {
+                state.open = false;
+                actions.cancelled = true;
+                return actions;
+            }
         }
     }
 
@@ -298,90 +349,14 @@ pub fn draw_settings_window(
                         draw_warning_banner(ui, msg, tokens, &mut actions);
                     }
 
-                    let show_theme = setting_matches_query(
-                        &state.search,
-                        "Theme",
-                        "Dark, light, or follow system appearance.",
-                        "appearance mode color colour dark light system application",
-                    );
-                    let show_editor_theme = setting_matches_query(
-                        &state.search,
-                        "Editor theme",
-                        "Surface palette across panels, menus, and dialogs.",
-                        "editor theme palette titanium basalt spruce midnight ink charcoal stone application",
-                    );
-                    let show_accent = setting_matches_query(
-                        &state.search,
-                        "Accent colour",
-                        "Active highlights and focus rings.",
-                        "accent color colour hex swatch highlight appearance application",
-                    );
-                    let show_scale = setting_matches_query(
-                        &state.search,
-                        "UI scale",
-                        "Text and interface size across Kiri.",
-                        "scale zoom size dpi font text interface ui application",
-                    );
-
-                    egui::ScrollArea::vertical()
-                        .max_height(ui.available_height())
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            // Reserve a right inset so controls always share one crisp right spine.
-                            Frame::new()
-                                .inner_margin(Margin {
-                                    left: 0,
-                                    right: 6,
-                                    top: 0,
-                                    bottom: 0,
-                                })
-                                .show(ui, |ui| {
-                                    if !show_theme
-                                        && !show_editor_theme
-                                        && !show_accent
-                                        && !show_scale
-                                    {
-                                        ui.add_space(SPACE_2);
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "No settings match \"{}\"",
-                                                    state.search.trim()
-                                                ))
-                                                .color(tokens.text_secondary),
-                                            );
-                                            ui.add_space(SPACE_1);
-                                            if ui.button("Clear search").clicked() {
-                                                state.search.clear();
-                                            }
-                                        });
-                                        return;
-                                    }
-
-                                    if show_theme {
-                                        draw_theme_row(ui, state, tokens, &mut actions);
-                                        if show_editor_theme || show_accent || show_scale {
-                                            draw_row_divider(ui, tokens);
-                                        }
-                                    }
-                                    if show_editor_theme {
-                                        draw_editor_theme_row(ui, state, tokens, &mut actions);
-                                        if show_accent || show_scale {
-                                            draw_row_divider(ui, tokens);
-                                        }
-                                    }
-                                    if show_accent {
-                                        draw_accent_row(ui, state, tokens, &mut actions);
-                                        if show_scale {
-                                            draw_row_divider(ui, tokens);
-                                        }
-                                    }
-                                    if show_scale {
-                                        draw_scale_row(ui, state, tokens, &mut actions);
-                                    }
-                                });
-                        });
+                    match state.active_category {
+                        SettingsCategory::Application => {
+                            draw_application_pane(ui, state, tokens, &mut actions);
+                        }
+                        SettingsCategory::Shortcuts => {
+                            draw_shortcuts_pane(ui, state, commands, tokens);
+                        }
+                    }
                 },
             );
 
@@ -675,6 +650,430 @@ fn draw_sidebar(
             }
         },
     );
+}
+
+fn draw_application_pane(
+    ui: &mut egui::Ui,
+    state: &mut SettingsWindowState,
+    tokens: &ThemeTokens,
+    actions: &mut SettingsActions,
+) {
+    let show_theme = setting_matches_query(
+        &state.search,
+        "Theme",
+        "Dark, light, or follow system appearance.",
+        "appearance mode color colour dark light system application",
+    );
+    let show_editor_theme = setting_matches_query(
+        &state.search,
+        "Editor theme",
+        "Surface palette across panels, menus, and dialogs.",
+        "editor theme palette titanium basalt spruce midnight ink charcoal stone application",
+    );
+    let show_accent = setting_matches_query(
+        &state.search,
+        "Accent colour",
+        "Active highlights and focus rings.",
+        "accent color colour hex swatch highlight appearance application",
+    );
+    let show_scale = setting_matches_query(
+        &state.search,
+        "UI scale",
+        "Text and interface size across Kiri.",
+        "scale zoom size dpi font text interface ui application",
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("kiri_settings_app_scroll")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 6,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if !show_theme && !show_editor_theme && !show_accent && !show_scale {
+                        draw_empty_search(ui, &mut state.search, tokens);
+                        return;
+                    }
+
+                    if show_theme {
+                        draw_theme_row(ui, state, tokens, actions);
+                        if show_editor_theme || show_accent || show_scale {
+                            draw_row_divider(ui, tokens);
+                        }
+                    }
+                    if show_editor_theme {
+                        draw_editor_theme_row(ui, state, tokens, actions);
+                        if show_accent || show_scale {
+                            draw_row_divider(ui, tokens);
+                        }
+                    }
+                    if show_accent {
+                        draw_accent_row(ui, state, tokens, actions);
+                        if show_scale {
+                            draw_row_divider(ui, tokens);
+                        }
+                    }
+                    if show_scale {
+                        draw_scale_row(ui, state, tokens, actions);
+                    }
+                });
+        });
+}
+
+fn draw_shortcuts_pane(
+    ui: &mut egui::Ui,
+    state: &mut SettingsWindowState,
+    commands: &[CommandDescriptor],
+    tokens: &ThemeTokens,
+) {
+    let defaults = default_keymap();
+    let effective = resolve_keymap(&state.draft.shortcuts);
+    let conflicts = find_conflicts(&effective);
+
+    let mut conflict_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for conflict in &conflicts {
+        for cmd_id in &conflict.command_ids {
+            let others: Vec<String> = conflict
+                .command_ids
+                .iter()
+                .filter(|other| *other != cmd_id)
+                .map(|other| {
+                    commands
+                        .iter()
+                        .find(|c| &c.id == other)
+                        .map_or_else(|| other.clone(), |c| c.title.clone())
+                })
+                .collect();
+            conflict_map.insert(cmd_id.clone(), others);
+        }
+    }
+
+    let mut visible: Vec<&CommandDescriptor> = commands
+        .iter()
+        .filter(|desc| {
+            let bindable = defaults.contains_key(&desc.id)
+                || state.draft.shortcuts.contains_key(&desc.id)
+                || desc.id == "ui.history"
+                || desc.id == "project.rename";
+            if !bindable {
+                return false;
+            }
+            let binding_kw = effective
+                .get(&desc.id)
+                .map(|b| b.canonical_string())
+                .unwrap_or_default();
+            setting_matches_query(
+                &state.search,
+                &desc.title,
+                &desc.description,
+                &format!(
+                    "{} {} {} shortcut keybind hotkey",
+                    desc.id, desc.category, binding_kw
+                ),
+            )
+        })
+        .collect();
+    visible.sort_by(|a, b| a.category.cmp(&b.category).then(a.title.cmp(&b.title)));
+
+    if !conflicts.is_empty() {
+        ui.add_space(SPACE_1);
+        Frame::new()
+            .fill(
+                tokens
+                    .error
+                    .gamma_multiply(if tokens.is_dark { 0.14 } else { 0.10 }),
+            )
+            .stroke(Stroke::new(1.0, tokens.error.gamma_multiply(0.55)))
+            .corner_radius(CornerRadius::same(RADIUS_MEDIUM))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, Icon::Warning, tokens.error);
+                    let msg = if conflicts.len() == 1 {
+                        format!(
+                            "1 shortcut conflict: {} is assigned to multiple commands.",
+                            conflicts[0].binding
+                        )
+                    } else {
+                        format!(
+                            "{} shortcut conflicts detected. Click a keycap to rebind.",
+                            conflicts.len()
+                        )
+                    };
+                    ui.label(
+                        RichText::new(msg)
+                            .size(FONT_SIZE_SMALL)
+                            .color(tokens.text_primary),
+                    );
+                });
+            });
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("kiri_settings_shortcuts_scroll")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 6,
+                    top: 4,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    if visible.is_empty() {
+                        draw_empty_search(ui, &mut state.search, tokens);
+                        return;
+                    }
+
+                    for (idx, desc) in visible.iter().enumerate() {
+                        let is_recording =
+                            state.recording_shortcut.as_deref() == Some(desc.id.as_str());
+                        let is_overridden = state.draft.shortcuts.contains_key(&desc.id);
+                        let effective_binding = effective.get(&desc.id);
+                        let conflict_names = conflict_map.get(&desc.id);
+                        let has_conflict = conflict_names.is_some();
+
+                        let row_w = ui.available_width();
+                        let (row_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 37.0), egui::Sense::hover());
+
+                        // Left: command title + subtle category / id hint.
+                        let text_rect = egui::Rect::from_min_max(
+                            row_rect.min,
+                            egui::pos2(
+                                (row_rect.right() - 188.0).max(row_rect.left() + 80.0),
+                                row_rect.bottom(),
+                            ),
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(text_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new(&desc.title)
+                                            .size(FONT_SIZE_BODY - 0.5)
+                                            .color(tokens.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{} · {}", desc.category, desc.id))
+                                            .size(FONT_SIZE_KEYCAP)
+                                            .color(tokens.text_muted),
+                                    );
+                                });
+                            },
+                        );
+
+                        // Right spine: warning badge + clickable keycap recorder + unbind/reset.
+                        let right_rect = egui::Rect::from_min_max(
+                            egui::pos2(text_rect.right(), row_rect.top()),
+                            row_rect.max,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+
+                                // Clear / Unbind button.
+                                if effective_binding.is_some() {
+                                    let (clr_rect, clr_resp) = ui.allocate_exact_size(
+                                        Vec2::splat(20.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if clr_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            clr_rect,
+                                            CornerRadius::same(RADIUS_SMALL),
+                                            tokens.control_bg,
+                                        );
+                                    }
+                                    paint_icon(
+                                        ui.painter(),
+                                        clr_rect.shrink(4.5),
+                                        Icon::Close,
+                                        if clr_resp.hovered() {
+                                            tokens.text_primary
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    );
+                                    if clr_resp.on_hover_text("Unbind shortcut").clicked() {
+                                        if defaults.contains_key(&desc.id) {
+                                            state.draft.shortcuts.insert(desc.id.clone(), None);
+                                        } else {
+                                            state.draft.shortcuts.remove(&desc.id);
+                                        }
+                                        if is_recording {
+                                            state.recording_shortcut = None;
+                                        }
+                                    }
+                                } else {
+                                    // Reserve the trailing unbind slot so all keycap pills align on one spine.
+                                    ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                                }
+
+                                // Recessed clickable keycap pill (locked to a single vertical spine).
+                                let key_label = if is_recording {
+                                    "Press keys…".to_owned()
+                                } else if let Some(b) = effective_binding {
+                                    format_binding(ui.ctx(), b)
+                                } else {
+                                    "Unbound".to_owned()
+                                };
+                                let pill_w = 104.0;
+                                let pill_h = 24.0;
+                                let (pill_rect, pill_resp) = ui.allocate_exact_size(
+                                    Vec2::new(pill_w, pill_h),
+                                    egui::Sense::click(),
+                                );
+                                let fill = if is_recording {
+                                    tokens.accent_soft
+                                } else {
+                                    tokens.keycap_bg
+                                };
+                                let stroke_color = if is_recording {
+                                    tokens.accent
+                                } else if has_conflict {
+                                    tokens.error
+                                } else if pill_resp.hovered() {
+                                    tokens.border_strong
+                                } else {
+                                    tokens.border
+                                };
+                                ui.painter().rect(
+                                    pill_rect,
+                                    CornerRadius::same(RADIUS_SMALL),
+                                    fill,
+                                    Stroke::new(1.0, stroke_color),
+                                    StrokeKind::Inside,
+                                );
+                                let fg = if is_recording {
+                                    tokens.accent
+                                } else if effective_binding.is_some() {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_muted
+                                };
+                                let font = if is_recording {
+                                    egui::FontId::proportional(FONT_SIZE_KEYCAP)
+                                } else {
+                                    egui::FontId::monospace(FONT_SIZE_KEYCAP)
+                                };
+                                let galley = ui.painter().layout_no_wrap(key_label, font, fg);
+                                let pos = egui::pos2(
+                                    pill_rect.center().x - galley.size().x * 0.5,
+                                    pill_rect.center().y - galley.size().y * 0.5,
+                                );
+                                ui.painter()
+                                    .galley_with_override_text_color(pos, galley, fg);
+
+                                let tip = if is_recording {
+                                    "Press a key combination (Esc to cancel)".to_owned()
+                                } else if let Some(others) = conflict_names {
+                                    format!(
+                                        "Conflicts with: {} — click to rebind",
+                                        others.join(", ")
+                                    )
+                                } else {
+                                    "Click to record a new shortcut".to_owned()
+                                };
+                                if pill_resp.on_hover_text(tip).clicked() {
+                                    state.recording_shortcut = if is_recording {
+                                        None
+                                    } else {
+                                        Some(desc.id.clone())
+                                    };
+                                }
+
+                                // Reset-to-default icon sits left of the pill so every keycap stays aligned.
+                                if is_overridden {
+                                    let (rst_rect, rst_resp) = ui.allocate_exact_size(
+                                        Vec2::splat(20.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if rst_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rst_rect,
+                                            CornerRadius::same(RADIUS_SMALL),
+                                            tokens.control_bg,
+                                        );
+                                    }
+                                    paint_icon(
+                                        ui.painter(),
+                                        rst_rect.shrink(4.0),
+                                        Icon::Undo,
+                                        if rst_resp.hovered() {
+                                            tokens.accent
+                                        } else {
+                                            tokens.text_secondary
+                                        },
+                                    );
+                                    if rst_resp
+                                        .on_hover_text("Reset shortcut to default")
+                                        .clicked()
+                                    {
+                                        state.draft.shortcuts.remove(&desc.id);
+                                        if is_recording {
+                                            state.recording_shortcut = None;
+                                        }
+                                    }
+                                }
+
+                                if let Some(others) = conflict_names {
+                                    let (warn_rect, warn_resp) = ui.allocate_exact_size(
+                                        Vec2::splat(16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        warn_rect.shrink(1.0),
+                                        Icon::Warning,
+                                        tokens.error,
+                                    );
+                                    warn_resp.on_hover_text(format!(
+                                        "Shortcut conflict with {}",
+                                        others.join(", ")
+                                    ));
+                                }
+                            },
+                        );
+
+                        if idx + 1 < visible.len() {
+                            draw_row_divider(ui, tokens);
+                        }
+                    }
+                });
+        });
+}
+
+fn draw_empty_search(ui: &mut egui::Ui, search: &mut String, tokens: &ThemeTokens) {
+    ui.add_space(SPACE_2);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(format!("No settings match \"{}\"", search.trim()))
+                .color(tokens.text_secondary),
+        );
+        ui.add_space(SPACE_1);
+        if ui.button("Clear search").clicked() {
+            search.clear();
+        }
+    });
 }
 
 fn draw_row_divider(ui: &mut egui::Ui, tokens: &ThemeTokens) {
@@ -1111,7 +1510,12 @@ fn draw_footer_bar(
 ) {
     let dirty = state.is_dirty(saved);
     let valid = state.hex_error.is_none();
-    let can_reset = !state.is_default_appearance() || state.hex_error.is_some();
+    let can_reset = match state.active_category {
+        SettingsCategory::Application => {
+            !state.is_default_appearance() || state.hex_error.is_some()
+        }
+        SettingsCategory::Shortcuts => !state.draft.shortcuts.is_empty(),
+    };
 
     let width = ui.available_width();
     let (bar_rect, _) =
@@ -1142,23 +1546,39 @@ fn draw_footer_bar(
             } else {
                 tokens.text_muted.gamma_multiply(0.5)
             };
+            let reset_tip = match state.active_category {
+                SettingsCategory::Application => {
+                    "Preview default appearance (click Apply or Done to save)"
+                }
+                SettingsCategory::Shortcuts => {
+                    "Preview default shortcuts (click Apply or Done to save)"
+                }
+            };
             let reset_btn = egui::Button::new(RichText::new("Reset").color(reset_color))
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(RADIUS_SMALL));
             if ui
                 .add_enabled(can_reset, reset_btn)
-                .on_hover_text("Preview default settings (click Apply or Done to save)")
+                .on_hover_text(reset_tip)
                 .clicked()
             {
-                let defaults = Settings::default();
-                state.draft.theme = defaults.theme;
-                state.draft.editor_theme = defaults.editor_theme;
-                state.draft.accent_color = defaults.accent_color.clone();
-                state.draft.ui_scale = defaults.ui_scale;
-                state.hex_input = defaults.accent_color.as_str().to_owned();
-                state.hex_error = None;
-                actions.preview_changed = true;
+                match state.active_category {
+                    SettingsCategory::Application => {
+                        let defaults = Settings::default();
+                        state.draft.theme = defaults.theme;
+                        state.draft.editor_theme = defaults.editor_theme;
+                        state.draft.accent_color = defaults.accent_color.clone();
+                        state.draft.ui_scale = defaults.ui_scale;
+                        state.hex_input = defaults.accent_color.as_str().to_owned();
+                        state.hex_error = None;
+                        actions.preview_changed = true;
+                    }
+                    SettingsCategory::Shortcuts => {
+                        state.draft.shortcuts.clear();
+                        state.recording_shortcut = None;
+                    }
+                }
             }
 
             if dirty {

@@ -33,7 +33,7 @@ pub const MIN_WINDOW_SIZE: [f32; 2] = [960.0, 540.0];
 /// Panel, menu, gutter, and chrome sizing constants calibrated for 1366x768 and larger screens.
 pub const MENU_BAR_HEIGHT: f32 = 36.0;
 pub const MENU_ROW_HEIGHT: f32 = 28.0;
-pub const MENU_WIDTH: f32 = 216.0;
+pub const MENU_WIDTH: f32 = 236.0;
 pub const DIALOG_HEADER_HEIGHT: f32 = 36.0;
 pub const DIALOG_FOOTER_HEIGHT: f32 = 48.0;
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
@@ -553,19 +553,38 @@ pub fn menu_row_button(
     shortcut: Option<&str>,
     tokens: &ThemeTokens,
 ) -> egui::Response {
+    menu_row_button_enabled(ui, icon, label, shortcut, true, tokens)
+}
+
+/// Compact `28 px` dropdown menu item with explicit enabled/disabled styling.
+pub fn menu_row_button_enabled(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+    tokens: &ThemeTokens,
+) -> egui::Response {
     // Use a fixed compact width instead of `ui.available_width()`, which stretches to the viewport
     // inside egui popups.
     let width = MENU_WIDTH;
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), egui::Sense::click());
-    if resp.hovered() {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), sense);
+    let hovered = enabled && resp.hovered();
+    if hovered {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(5), tokens.menu_hover_bg);
     }
 
     let mut x = rect.left() + 8.0;
     if let Some(icon) = icon {
-        let icon_color = if resp.hovered() {
+        let icon_color = if !enabled {
+            tokens.text_muted.gamma_multiply(0.45)
+        } else if hovered {
             tokens.accent
         } else {
             tokens.text_muted
@@ -576,17 +595,22 @@ pub fn menu_row_button(
         x += 21.0;
     }
 
+    let fg = if enabled {
+        tokens.text_primary
+    } else {
+        tokens.text_muted.gamma_multiply(0.55)
+    };
     let font = FontId::proportional(FONT_SIZE_MONOSPACE);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, tokens.text_primary);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
     let text_pos = egui::pos2(x, rect.center().y - galley.size().y * 0.5);
     ui.painter()
-        .galley_with_override_text_color(text_pos, galley, tokens.text_primary);
+        .galley_with_override_text_color(text_pos, galley, fg);
 
     if let Some(sc) = shortcut {
         let sc_font = FontId::monospace(FONT_SIZE_KEYCAP);
-        let sc_color = if resp.hovered() {
+        let sc_color = if !enabled {
+            tokens.text_muted.gamma_multiply(0.4)
+        } else if hovered {
             tokens.text_secondary
         } else {
             tokens.text_muted

@@ -318,6 +318,7 @@ fn layout_commands_validate_persist_and_reset() {
             { "kind": "pane", "panel": "media" },
             { "kind": "pane", "panel": "viewer" },
             { "kind": "pane", "panel": "inspector" },
+            { "kind": "pane", "panel": "history" },
             { "kind": "pane", "panel": "timeline" }
         ]
     });
@@ -366,4 +367,171 @@ fn settings_set_validates_atomically_on_invalid_params() {
     assert_eq!(bad.error.unwrap().code, ErrorCode::ValidationError);
     // Theme must remain unchanged because the command failed validation.
     assert_eq!(engine.settings().theme, kiri_engine::ThemeMode::Dark);
+}
+
+#[test]
+fn registry_distinguishes_headless_and_ui_commands() {
+    let mut engine = Engine::new();
+    let commands = engine.list_commands();
+    assert!(commands.iter().any(|c| c.id == "history.list"));
+    assert!(commands.iter().any(|c| c.id == "shortcuts.set"));
+    assert!(commands.iter().any(|c| c.id == "ui.command_palette"));
+
+    let ui_err = engine.execute_envelope("ui.settings", &json!({}));
+    assert!(!ui_err.ok);
+    assert_eq!(ui_err.error.unwrap().code, ErrorCode::InvalidParams);
+}
+
+#[test]
+fn unlimited_history_and_jump_work_headlessly() {
+    let mut engine = Engine::new();
+    let _ = engine
+        .execute("project.new", &json!({ "name": "H0" }))
+        .unwrap();
+    for i in 1..=140 {
+        let _ = engine
+            .execute("project.rename", &json!({ "name": format!("H{i}") }))
+            .unwrap();
+    }
+
+    let list = engine.execute_envelope("history.list", &json!({}));
+    assert!(list.ok);
+    let data = list.data.unwrap();
+    assert_eq!(data["total_steps"], 141);
+    assert_eq!(data["cursor"], 140);
+    assert_eq!(data["can_undo"], true);
+    assert_eq!(data["can_redo"], false);
+
+    let jumped = engine.execute_envelope("history.jump", &json!({ "index": 3 }));
+    assert!(jumped.ok);
+    let jdata = jumped.data.unwrap();
+    assert_eq!(jdata["project"]["name"], "H3");
+    assert_eq!(jdata["history"]["cursor"], 3);
+    assert_eq!(jdata["history"]["can_undo"], true);
+    assert_eq!(jdata["history"]["can_redo"], true);
+
+    let oob = engine.execute_envelope("history.jump", &json!({ "index": 999 }));
+    assert!(!oob.ok);
+    assert_eq!(oob.error.unwrap().code, ErrorCode::InvalidParams);
+}
+
+#[test]
+fn shortcuts_rebind_conflict_warn_persist_and_reset() {
+    let dir = temp_dir("shortcuts");
+    let path = dir.join("settings.json");
+
+    let mut engine = Engine::with_settings_path(path.clone());
+    let initial = engine.execute_envelope("shortcuts.list", &json!({}));
+    assert!(initial.ok);
+    assert!(
+        initial.data.unwrap()["conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Rebind ui.about to Ctrl+K (conflicts with ui.command_palette default).
+    let rebound = engine.execute_envelope(
+        "shortcuts.set",
+        &json!({ "command_id": "ui.about", "binding": "ctrl+k" }),
+    );
+    assert!(rebound.ok, "shortcuts.set failed: {:?}", rebound.error);
+    let rdata = rebound.data.unwrap();
+    let conflicts = rdata["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["binding"], "Ctrl+K");
+
+    // Persistence across restart.
+    let restarted = Engine::with_settings_path(path.clone());
+    let snap = restarted.shortcuts_snapshot();
+    assert_eq!(snap.conflicts.len(), 1);
+    let about_entry = snap
+        .shortcuts
+        .iter()
+        .find(|s| s.command_id == "ui.about")
+        .unwrap();
+    assert_eq!(about_entry.binding.as_deref(), Some("Ctrl+K"));
+    assert!(about_entry.is_overridden);
+
+    // Reset single command clears conflict and persists.
+    let mut restarted = restarted;
+    let reset_one = engine_exec_ok(
+        &mut restarted,
+        "shortcuts.reset",
+        &json!({ "command_id": "ui.about" }),
+    );
+    assert!(reset_one["conflicts"].as_array().unwrap().is_empty());
+
+    // Unbinding a default command stores null override cleanly.
+    let unbound = engine_exec_ok(
+        &mut restarted,
+        "shortcuts.set",
+        &json!({ "command_id": "ui.about", "binding": null }),
+    );
+    let entry = unbound["shortcuts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["command_id"] == "ui.about")
+        .unwrap();
+    assert!(entry["binding"].is_null());
+    assert_eq!(entry["is_overridden"], true);
+
+    // Unknown command or bad binding rejected cleanly.
+    let bad_cmd = restarted.execute_envelope(
+        "shortcuts.set",
+        &json!({ "command_id": "no.such.cmd", "binding": "F2" }),
+    );
+    assert_eq!(bad_cmd.error.unwrap().code, ErrorCode::UnknownCommand);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_step02_settings_migrates_history_panel_without_warning() {
+    let dir = temp_dir("legacy-settings");
+    let path = dir.join("settings.json");
+    let step02_json = r##"{
+        "schema_version": 1,
+        "theme": "light",
+        "editor_theme": "spruce",
+        "accent_color": "#8b8dff",
+        "ui_scale": 1.25,
+        "layout": {
+            "kind": "split",
+            "axis": "vertical",
+            "shares": [0.69, 0.31],
+            "children": [
+                {
+                    "kind": "split",
+                    "axis": "horizontal",
+                    "shares": [0.20, 0.60, 0.20],
+                    "children": [
+                        { "kind": "pane", "panel": "media" },
+                        { "kind": "pane", "panel": "viewer" },
+                        { "kind": "pane", "panel": "inspector" }
+                    ]
+                },
+                { "kind": "pane", "panel": "timeline" }
+            ]
+        }
+    }"##;
+    fs::write(&path, step02_json).unwrap();
+    let engine = Engine::with_settings_path(path);
+    assert!(engine.settings_warning().is_none());
+    assert_eq!(engine.settings().theme, kiri_engine::ThemeMode::Light);
+    assert_eq!(
+        engine.settings().editor_theme,
+        kiri_engine::EditorTheme::Spruce
+    );
+    assert_eq!(engine.settings().accent_color.as_str(), "#8b8dff");
+    assert!(engine.settings().layout.validate().is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn engine_exec_ok(engine: &mut Engine, id: &str, params: &serde_json::Value) -> serde_json::Value {
+    let resp = engine.execute_envelope(id, params);
+    assert!(resp.ok, "{id} failed: {:?}", resp.error);
+    resp.data.unwrap()
 }

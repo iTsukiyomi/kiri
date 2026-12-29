@@ -34,6 +34,8 @@ fn list_outputs_valid_json_with_schemas() {
     assert_eq!(json["ok"], true);
     let commands = json["commands"].as_array().unwrap();
     assert!(commands.iter().any(|c| c["id"] == "app.info"));
+    assert!(commands.iter().any(|c| c["id"] == "history.list"));
+    assert!(commands.iter().any(|c| c["id"] == "shortcuts.set"));
     assert!(
         commands
             .iter()
@@ -230,7 +232,7 @@ fn layout_reset_command_works_headlessly() {
     let settings_path = dir.join("settings.json");
     let settings_arg = settings_path.to_str().unwrap();
 
-    let custom = r#"{"layout":{"kind":"tabs","active":0,"children":[{"kind":"pane","panel":"media"},{"kind":"pane","panel":"viewer"},{"kind":"pane","panel":"inspector"},{"kind":"pane","panel":"timeline"}]}}"#;
+    let custom = r#"{"layout":{"kind":"tabs","active":0,"children":[{"kind":"pane","panel":"media"},{"kind":"pane","panel":"viewer"},{"kind":"pane","panel":"inspector"},{"kind":"pane","panel":"history"},{"kind":"pane","panel":"timeline"}]}}"#;
     let set = Command::new(cli_bin())
         .args([
             "run",
@@ -253,6 +255,73 @@ fn layout_reset_command_works_headlessly() {
     assert_eq!(reset.status.code(), Some(0));
     let reset_json: Value = serde_json::from_slice(&reset.stdout).unwrap();
     assert_eq!(reset_json["data"]["kind"], "split");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_and_shortcuts_commands_work_headlessly() {
+    let dir = temp_dir("history-shortcuts-cli");
+    let settings_path = dir.join("settings.json");
+    let settings_arg = settings_path.to_str().unwrap();
+
+    // Batch creates a project, renames twice, lists history, and jumps back to index 1.
+    let batch = serde_json::json!([
+        { "command": "project.new", "params": { "name": "H0" } },
+        { "command": "project.rename", "params": { "name": "H1" } },
+        { "command": "project.rename", "params": { "name": "H2" } },
+        { "command": "history.list" },
+        { "command": "history.jump", "params": { "index": 1 } }
+    ]);
+    let batch_file = dir.join("hist.json");
+    fs::write(&batch_file, batch.to_string()).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args(["batch", batch_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["results"][3]["data"]["total_steps"], 3);
+    assert_eq!(json["results"][4]["data"]["project"]["name"], "H1");
+
+    // Rebind ui.about to Ctrl+K via CLI, verify conflict warning and persistence, then reset.
+    let set = Command::new(cli_bin())
+        .args([
+            "run",
+            "shortcuts.set",
+            "--settings",
+            settings_arg,
+            "--params",
+            r#"{"command_id":"ui.about","binding":"Ctrl+K"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set.status.code(), Some(0));
+    let set_json: Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(set_json["data"]["conflicts"][0]["binding"], "Ctrl+K");
+
+    let list = Command::new(cli_bin())
+        .args(["run", "shortcuts.list", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["data"]["conflicts"].as_array().unwrap().len(), 1);
+
+    let reset = Command::new(cli_bin())
+        .args(["run", "shortcuts.reset", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    assert_eq!(reset.status.code(), Some(0));
+    let reset_json: Value = serde_json::from_slice(&reset.stdout).unwrap();
+    assert!(
+        reset_json["data"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

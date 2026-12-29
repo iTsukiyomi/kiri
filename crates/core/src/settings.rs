@@ -1,10 +1,11 @@
 //! Versioned application settings and framework-independent dock layout model.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
+use crate::shortcut::validate_shortcut_overrides;
 
 /// Current settings JSON schema version.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -184,12 +185,19 @@ pub enum PanelId {
     Media,
     Viewer,
     Inspector,
+    History,
     Timeline,
 }
 
 impl PanelId {
     /// Every workspace panel that must appear in a valid layout.
-    pub const ALL: [Self; 4] = [Self::Media, Self::Viewer, Self::Inspector, Self::Timeline];
+    pub const ALL: [Self; 5] = [
+        Self::Media,
+        Self::Viewer,
+        Self::Inspector,
+        Self::History,
+        Self::Timeline,
+    ];
 
     /// Human-readable panel title.
     #[must_use]
@@ -198,6 +206,7 @@ impl PanelId {
             Self::Media => "Media",
             Self::Viewer => "Viewer",
             Self::Inspector => "Inspector",
+            Self::History => "History",
             Self::Timeline => "Timeline",
         }
     }
@@ -233,7 +242,7 @@ pub enum LayoutNode {
 
 impl LayoutNode {
     /// Returns the default workspace layout:
-    /// top row `Media | Viewer | Inspector`, bottom row `Timeline`.
+    /// top row `Media | Viewer | Tabs(Inspector, History)`, bottom row `Timeline`.
     #[must_use]
     pub fn default_workspace() -> Self {
         Self::Split {
@@ -250,8 +259,16 @@ impl LayoutNode {
                         Self::Pane {
                             panel: PanelId::Viewer,
                         },
-                        Self::Pane {
-                            panel: PanelId::Inspector,
+                        Self::Tabs {
+                            children: vec![
+                                Self::Pane {
+                                    panel: PanelId::Inspector,
+                                },
+                                Self::Pane {
+                                    panel: PanelId::History,
+                                },
+                            ],
+                            active: 0,
                         },
                     ],
                 },
@@ -259,6 +276,91 @@ impl LayoutNode {
                     panel: PanelId::Timeline,
                 },
             ],
+        }
+    }
+
+    /// Migrates a persisted legacy layout missing newly added panels (like `History`) by
+    /// inserting `History` as a tab alongside `Inspector`. Returns `true` if modified.
+    pub fn migrate_missing_panels(&mut self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.collect_panels(&mut seen);
+        if !seen.contains(&PanelId::History) {
+            if self.insert_history_beside_inspector() {
+                return true;
+            }
+            let existing = std::mem::replace(
+                self,
+                Self::Pane {
+                    panel: PanelId::History,
+                },
+            );
+            *self = Self::Tabs {
+                children: vec![
+                    existing,
+                    Self::Pane {
+                        panel: PanelId::History,
+                    },
+                ],
+                active: 0,
+            };
+            return true;
+        }
+        false
+    }
+
+    fn collect_panels(&self, seen: &mut BTreeSet<PanelId>) {
+        match self {
+            Self::Pane { panel } => {
+                seen.insert(*panel);
+            }
+            Self::Split { children, .. } | Self::Tabs { children, .. } => {
+                for child in children {
+                    child.collect_panels(seen);
+                }
+            }
+        }
+    }
+
+    fn insert_history_beside_inspector(&mut self) -> bool {
+        match self {
+            Self::Pane {
+                panel: PanelId::Inspector,
+            } => {
+                *self = Self::Tabs {
+                    children: vec![
+                        Self::Pane {
+                            panel: PanelId::Inspector,
+                        },
+                        Self::Pane {
+                            panel: PanelId::History,
+                        },
+                    ],
+                    active: 0,
+                };
+                true
+            }
+            Self::Pane { .. } => false,
+            Self::Tabs { children, .. } => {
+                if children.iter().any(|c| {
+                    matches!(
+                        c,
+                        Self::Pane {
+                            panel: PanelId::Inspector
+                        }
+                    )
+                }) {
+                    children.push(Self::Pane {
+                        panel: PanelId::History,
+                    });
+                    return true;
+                }
+                children
+                    .iter_mut()
+                    .any(Self::insert_history_beside_inspector)
+            }
+            Self::Split { children, .. } => children
+                .iter_mut()
+                .any(Self::insert_history_beside_inspector),
         }
     }
 
@@ -458,6 +560,9 @@ pub struct Settings {
     pub accent_color: AccentColor,
     pub ui_scale: f32,
     pub layout: LayoutNode,
+    /// User keyboard shortcut overrides keyed by command ID (`None` explicitly unbinds).
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, Option<String>>,
 }
 
 impl Default for Settings {
@@ -469,12 +574,13 @@ impl Default for Settings {
             accent_color: AccentColor::default(),
             ui_scale: DEFAULT_UI_SCALE,
             layout: LayoutNode::default_workspace(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
 
 impl Settings {
-    /// Validates schema version, UI scale, and workspace layout invariants.
+    /// Validates schema version, UI scale, workspace layout, and shortcut override invariants.
     ///
     /// # Errors
     /// Returns [`CoreError`] if any setting is invalid or the schema version is unsupported.
@@ -487,6 +593,7 @@ impl Settings {
         }
         validate_ui_scale(self.ui_scale)?;
         self.layout.validate()?;
+        validate_shortcut_overrides(&self.shortcuts)?;
         Ok(())
     }
 
@@ -533,6 +640,20 @@ impl Settings {
         layout.validate()?;
         let mut next = self.clone();
         next.layout = layout;
+        Ok(next)
+    }
+
+    /// Returns a copy with validated shortcut overrides.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidShortcut`] if any override key or binding is invalid.
+    pub fn with_shortcuts(
+        &self,
+        shortcuts: BTreeMap<String, Option<String>>,
+    ) -> Result<Self, CoreError> {
+        validate_shortcut_overrides(&shortcuts)?;
+        let mut next = self.clone();
+        next.shortcuts = shortcuts;
         Ok(next)
     }
 }
@@ -652,7 +773,7 @@ mod tests {
                 .iter()
                 .map(|panel| LayoutNode::Pane { panel: *panel })
                 .collect(),
-            active: 4,
+            active: 5,
         };
         assert!(bad_active.validate().is_err());
 
@@ -701,8 +822,16 @@ mod tests {
                         LayoutNode::Pane {
                             panel: PanelId::Viewer,
                         },
-                        LayoutNode::Pane {
-                            panel: PanelId::Inspector,
+                        LayoutNode::Tabs {
+                            children: vec![
+                                LayoutNode::Pane {
+                                    panel: PanelId::Inspector,
+                                },
+                                LayoutNode::Pane {
+                                    panel: PanelId::History,
+                                },
+                            ],
+                            active: 0,
                         },
                     ],
                 },
@@ -713,5 +842,37 @@ mod tests {
         };
         assert!(a.approx_eq(&b, 0.001));
         assert!(!a.approx_eq(&b, 0.0001));
+    }
+
+    #[test]
+    fn legacy_four_panel_layout_migrates_history_beside_inspector() {
+        let mut legacy = LayoutNode::Split {
+            axis: LayoutAxis::Vertical,
+            shares: vec![0.69, 0.31],
+            children: vec![
+                LayoutNode::Split {
+                    axis: LayoutAxis::Horizontal,
+                    shares: vec![0.20, 0.60, 0.20],
+                    children: vec![
+                        LayoutNode::Pane {
+                            panel: PanelId::Media,
+                        },
+                        LayoutNode::Pane {
+                            panel: PanelId::Viewer,
+                        },
+                        LayoutNode::Pane {
+                            panel: PanelId::Inspector,
+                        },
+                    ],
+                },
+                LayoutNode::Pane {
+                    panel: PanelId::Timeline,
+                },
+            ],
+        };
+        assert!(legacy.validate().is_err());
+        assert!(legacy.migrate_missing_panels());
+        assert!(legacy.validate().is_ok());
+        assert!(!legacy.migrate_missing_panels());
     }
 }

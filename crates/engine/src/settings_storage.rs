@@ -89,7 +89,7 @@ pub fn load_settings_file(path: &Path) -> SettingsLoadOutcome {
         }
     };
 
-    let settings: Settings = match serde_json::from_slice(&bytes) {
+    let mut settings: Settings = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
         Err(err) => {
             return SettingsLoadOutcome {
@@ -102,6 +102,11 @@ pub fn load_settings_file(path: &Path) -> SettingsLoadOutcome {
             };
         }
     };
+
+    // Upgrade valid persisted layouts from earlier steps that predate newly added panels.
+    if settings.schema_version == kiri_core::SETTINGS_SCHEMA_VERSION {
+        let _ = settings.layout.migrate_missing_panels();
+    }
 
     if let Err(err) = settings.validate() {
         return SettingsLoadOutcome {

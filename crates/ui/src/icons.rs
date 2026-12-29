@@ -2,7 +2,7 @@
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
-/// Icons used by the Step 01 workspace shell.
+/// Original geometric icons used across Kiri's UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     /// Original Kiri brand mark (diagonal cut through a rounded frame).
@@ -25,6 +25,18 @@ pub enum Icon {
     Search,
     /// Close dialog `×` glyph.
     Close,
+    /// Undo counterclockwise arrow glyph.
+    Undo,
+    /// Redo clockwise arrow glyph.
+    Redo,
+    /// History clock/list glyph.
+    History,
+    /// Keyboard shortcut editor glyph.
+    Keyboard,
+    /// Command palette prompt glyph (`>_`).
+    Command,
+    /// Warning triangle glyph.
+    Warning,
 }
 
 /// Draws `icon` inside `rect` using crisp geometric strokes in `color`.
@@ -118,6 +130,52 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
             painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
         }
+        Icon::Undo => {
+            painter.line_segment([p(0.18, 0.38), p(0.64, 0.38)], stroke);
+            painter.line_segment([p(0.64, 0.38), p(0.82, 0.50)], stroke);
+            painter.line_segment([p(0.82, 0.50), p(0.82, 0.70)], stroke);
+            painter.line_segment([p(0.82, 0.70), p(0.64, 0.80)], stroke);
+            painter.line_segment([p(0.64, 0.80), p(0.36, 0.80)], stroke);
+            painter.line_segment([p(0.34, 0.22), p(0.18, 0.38)], stroke);
+            painter.line_segment([p(0.34, 0.54), p(0.18, 0.38)], stroke);
+        }
+        Icon::Redo => {
+            painter.line_segment([p(0.82, 0.38), p(0.36, 0.38)], stroke);
+            painter.line_segment([p(0.36, 0.38), p(0.18, 0.50)], stroke);
+            painter.line_segment([p(0.18, 0.50), p(0.18, 0.70)], stroke);
+            painter.line_segment([p(0.18, 0.70), p(0.36, 0.80)], stroke);
+            painter.line_segment([p(0.36, 0.80), p(0.64, 0.80)], stroke);
+            painter.line_segment([p(0.66, 0.22), p(0.82, 0.38)], stroke);
+            painter.line_segment([p(0.66, 0.54), p(0.82, 0.38)], stroke);
+        }
+        Icon::History => {
+            painter.circle_stroke(rect.center(), min_dim * 0.38, stroke);
+            painter.line_segment([p(0.50, 0.26), p(0.50, 0.52)], stroke);
+            painter.line_segment([p(0.50, 0.52), p(0.68, 0.62)], stroke);
+        }
+        Icon::Keyboard => {
+            let body = Rect::from_min_max(p(0.08, 0.26), p(0.92, 0.76));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            for nx in [0.24, 0.41, 0.59, 0.76] {
+                painter.circle_filled(p(nx, 0.44), min_dim * 0.045, color);
+            }
+            painter.line_segment([p(0.28, 0.62), p(0.72, 0.62)], stroke);
+        }
+        Icon::Command => {
+            let frame = Rect::from_min_max(p(0.10, 0.18), p(0.90, 0.82));
+            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.line_segment([p(0.28, 0.38), p(0.46, 0.50)], stroke);
+            painter.line_segment([p(0.46, 0.50), p(0.28, 0.62)], stroke);
+            painter.line_segment([p(0.52, 0.62), p(0.72, 0.62)], stroke);
+        }
+        Icon::Warning => {
+            let tri = [p(0.50, 0.14), p(0.90, 0.84), p(0.10, 0.84)];
+            painter.line_segment([tri[0], tri[1]], stroke);
+            painter.line_segment([tri[1], tri[2]], stroke);
+            painter.line_segment([tri[2], tri[0]], stroke);
+            painter.line_segment([p(0.50, 0.38), p(0.50, 0.59)], stroke);
+            painter.circle_filled(p(0.50, 0.72), min_dim * 0.055, color);
+        }
     }
 }
 
@@ -149,6 +207,12 @@ mod tests {
             Icon::Settings,
             Icon::Search,
             Icon::Close,
+            Icon::Undo,
+            Icon::Redo,
+            Icon::History,
+            Icon::Keyboard,
+            Icon::Command,
+            Icon::Warning,
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in all {

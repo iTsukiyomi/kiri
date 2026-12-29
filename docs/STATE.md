@@ -3,6 +3,27 @@
 ## Completed steps
 - **Step 01: done** — Workspace skeleton and UI shell (`K01.1`-`K01.9`). Approved by user.
 - **Step 02: done** — Settings window and dockable layout (`K02.1`-`K02.4`). Approved by user.
+- **Step 03: done** — Commands, unlimited undo/redo, history panel, command palette, and shortcuts (`K03.1`-`K03.6`). Approved by user.
+
+## Built in Step 03
+- **Core (`kiri-core`):**
+  - `crates/core/src/shortcut.rs`: framework-independent `KeyBinding` parser/normalizer (`primary` = Ctrl/Cmd, `alt`, `shift`, closed key allowlist, text-editing conflict detection, specificity ordering), Kiri's own conflict-free default keymap (`app.quit` `Ctrl+Q`, `layout.reset` `Ctrl+Shift+0`, `project.undo` `Ctrl+Z`, `project.redo` `Ctrl+Shift+Z`, `ui.about` `F1`, `ui.command_palette` `Ctrl+K`, `ui.settings` `Ctrl+,`), override validator (capped at 256 entries), and `find_conflicts` detector.
+  - `crates/core/src/command.rs`: upgraded `UndoStack` to **unlimited** depth with labeled `HistoryEntry` records, `HistorySnapshot` cursor metadata, and direct `jump_to(index)` support. Added `CommandScope` (`headless` | `ui`) and `category` to `CommandDescriptor`.
+  - `crates/core/src/settings.rs`: added `PanelId::History` (tabbed cleanly beside `Inspector` in the default workspace layout), `Settings.shortcuts: BTreeMap<String, Option<String>>` (`#[serde(default)]`, `None` explicitly unbinds), and `LayoutNode::migrate_missing_panels()` to upgrade persisted Step 02 layouts seamlessly without losing user theme/accent/scale/split shares.
+  - Added `CoreError::InvalidShortcut`.
+- **Engine (`kiri-engine`):**
+  - `crates/engine/src/registry.rs`: runtime `CommandRegistry` mapping every command ID (both `Headless` and `Ui`) to its descriptor and handler. Attempting to run a `Ui` command headlessly returns `INVALID_PARAMS`.
+  - `crates/engine/src/commands.rs` & `engine.rs`: registered `history.list`, `history.jump`, `shortcuts.list`, `shortcuts.set`, `shortcuts.reset`, `app.quit`, `ui.settings`, `ui.command_palette`, `ui.history`, and `ui.about`. `project.new`/`project.open`/`project.rename` record labeled history states; `shortcuts.set` normalizes, detects conflicts, and persists atomically.
+  - `crates/engine/src/settings_storage.rs`: automatically migrates legacy Step 02 layouts missing `PanelId::History` on load while keeping strict validation on explicit `layout.set` calls.
+- **UI (`kiri-ui`):**
+  - `crates/ui/src/shortcuts.rs`: converts `KeyBinding` <-> `egui::KeyboardShortcut`, formats keycaps cleanly, captures recorded shortcuts (`Esc` cancels recording), and matches shortcuts most-specific first (skipping text-editing-conflicting single keys while typing).
+  - `crates/ui/src/history_panel.rs` (`PanelId::History` dock island): quiet sub-header with `Undo`/`Redo` buttons and state count, clickable jump-to-state rows with borderless tonal active row + `3 px` left accent bar, dimmed redoable entries, and calm centered empty state when no project is open.
+  - `crates/ui/src/command_palette.rs`: frameless `520 px` upper-center modal (`Ctrl+K`) with soft dimmed scrim, auto-focused recessed search bar, prefix-ranked multi-term filtering, disabled-state dimming, live effective shortcut keycap chips, and full keyboard nav (`Up`/`Down`/`Enter`/`Esc`).
+  - `crates/ui/src/settings_window.rs`: added incremental **`Shortcuts`** sidebar category right beneath `Application` (sorted by category then title, clickable recessed keycap recorder, `×` unbind, `↺` reset-to-default left of pill so every keycap locks to one vertical spine, red conflict summary banner + warning triangle badges + tooltips, unified `Reset | Apply | Done` draft workflow, and shared header search across both categories).
+  - `crates/ui/src/app.rs` & `theme.rs`: routed **every menu item** (`File`, `Edit`, `View`, `Help`), shortcut trigger, and palette choice through `dispatch_command(ctx, command_id)`. Added `Edit` menu (`Undo`/`Redo` disabled cleanly when unavailable), `View -> Command Palette…` and `View -> History`, `menu_row_button_enabled`, `MENU_WIDTH = 236 px`, and silent skip for `Ctrl+Z`/`Ctrl+Shift+Z` when no undo/redo history exists.
+  - Added vector icons in `crates/ui/src/icons.rs`: `Undo`, `Redo`, `History`, `Keyboard`, `Command`, `Warning`.
+- **CLI tests (`apps/kiri-cli/tests/cli.rs`):** Added headless end-to-end tests for `history.list`, `history.jump`, `shortcuts.list`, `shortcuts.set` (conflict warning + persistence), and `shortcuts.reset`.
+- **Rules (`.agents/rules/03-ui.md`):** Updated incremental Settings sidebar list (`Application`, `Shortcuts`) and `MENU_WIDTH = 236 px`.
 
 ## Built in Step 02
 - **Core (`kiri-core/src/settings.rs`):**
@@ -61,6 +82,13 @@
 - **Project rule update:** Updated `AGENTS.md` and `.agents/workflows/step.md` to require user approval before committing each step.
 
 ## Measured numbers (Windows 11 / MSVC, release build)
+- **Step 03:**
+  - `kiri.exe`: `15,888,384` bytes (~15.15 MB, `+583,168` bytes / `+0.56 MB` vs Step 02; zero new dependencies)
+  - `kiri-cli.exe`: `1,908,224` bytes (~1.82 MB, `+265,216` bytes / `+0.25 MB` vs Step 02)
+  - `kiri.exe` settled idle RAM (`t=5s..8s`): `171.5 MB` -> `171.5 MB` (target `< 250 MB`)
+  - `kiri.exe` settled idle CPU (`t=5s..8s`, 3s window): `0 s` delta
+  - `cargo test`: 78 passed, 0 failed (`kiri`: 1, `kiri-cli`: 3 unit + 7 integration, `kiri-core`: 24, `kiri-engine`: 16, `kiri-render`: 2, `kiri-ui`: 25).
+  - Clean exit verified in both Dark and Light launches (`CloseMainWindow` + `WaitForExit(3000)` -> `True`).
 - **Step 02:**
   - `kiri.exe`: `15,305,216` bytes (~14.60 MB, `+572,928` bytes / `+0.55 MB` vs Step 01)
   - `kiri-cli.exe`: `1,643,008` bytes (~1.57 MB, `+217,088` bytes / `+0.21 MB` vs Step 01)
@@ -75,7 +103,7 @@
 
 ## Known issues & unverified items
 - **Not verified on Linux:** Build, Wayland/X11 window open/close, `$XDG_CONFIG_HOME` config loading, and system theme detection were not executed on Linux.
-- **Not verified visually by hand:** Interactive mouse drag-and-drop docking, divider resizing, dialog header dragging, `ThemeMode::System` live OS theme switching, and `960x540` at `200%` UI scale were verified via automated tests rather than live mouse interaction. Main workspace, hover-open `File` dropdown, Settings dialog (Dark with Iris accent, Dark with default Teal accent, Light with Teal accent, expanded inline search, and corrupt-file warning banner) were launched and visually inspected via real DPI-aware screenshots.
+- **Not verified visually by hand:** Interactive mouse drag-and-drop docking, divider resizing, dialog header dragging, `ThemeMode::System` live OS theme switching, `960x540` at `200%` UI scale, live key-capture recording via keyboard presses in `Settings -> Shortcuts`, and a populated `History` panel with an open project were verified via automated tests rather than interactive desktop playtesting. Step 03 main workspace (with `Inspector | History` tab island), hover-open `Edit` & `View` menus, `History` empty state, `Command Palette` (Dark), `Settings -> Shortcuts` (Dark), `About Kiri` opened via rebound `Ctrl+K` (Light), and `Settings -> Shortcuts` conflict banner + spine alignment (Light) were visually inspected via real DPI-aware screenshots.
 - **CLI `batch --settings` partial persistence:** `settings.set` / `layout.set` inside a batch write immediately to `--settings` (unlike `--save` for project files, which writes only if all batch steps succeed).
 - **Windows release stderr:** `apps/kiri` uses `windows_subsystem = "windows"` in release builds, so stderr logs/panics are only visible when launched with redirected stderr or in debug builds.
 - **Minor follow-ups deferred from reviews:** `NEXT_PROJECT_SEQ` starts at `1` per process; `crates/render` uses a 4-byte push loop for empty frames; `Icon::Info`/`Icon::Quit` and Step 01 panel default/min width constants in `theme.rs` are only referenced in tests; `read_capped_bytes` maps `NotFound` to `EngineError::ProjectNotFound` even when called for settings/params files.

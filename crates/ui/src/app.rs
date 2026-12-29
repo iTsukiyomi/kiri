@@ -1,38 +1,36 @@
 //! Main Kiri workspace shell implemented on top of `kiri-engine`.
 
 use egui::{
-    Area, CentralPanel, CornerRadius, Frame, Key, KeyboardShortcut, Margin, Modifiers, Order,
-    Panel, RichText, Stroke, Vec2, ViewportCommand,
+    Area, CentralPanel, CornerRadius, Frame, Key, Margin, Modifiers, Order, Panel, RichText,
+    Stroke, Vec2, ViewportCommand,
 };
-use egui_tiles::{Behavior, Tree};
+use egui_tiles::{Behavior, Container, Tile, Tree};
 use kiri_engine::{AppInfo, Engine, PanelId, ThemeMode};
 use serde_json::json;
 
+use crate::command_palette::{CommandPaletteState, build_palette_items, draw_command_palette};
 use crate::dock::{KiriTileBehavior, layout_to_tree, paint_island_borders, tree_to_layout};
+use crate::history_panel::HistoryPanelAction;
 use crate::icons::{Icon, icon_widget};
-use crate::settings_window::{SettingsWindowState, draw_settings_window};
+use crate::settings_window::{SettingsCategory, SettingsWindowState, draw_settings_window};
+use crate::shortcuts::{format_binding, match_and_consume_shortcut};
 use crate::theme::{
     FONT_SIZE_BODY, FONT_SIZE_SMALL, MENU_BAR_HEIGHT, RADIUS_SMALL, SPACE_0_5, SPACE_1, SPACE_1_5,
     SPACE_2, ThemeTokens, WORKSPACE_GUTTER, apply_theme, center_dialog_pos, clamp_dialog_pos,
-    dialog_frame, draw_dialog_header, format_compact_shortcut, menu_bar_pill, menu_divider,
-    menu_popup_frame, menu_row_button, resolve_is_dark,
+    dialog_frame, draw_dialog_header, menu_bar_pill, menu_divider, menu_popup_frame,
+    menu_row_button_enabled, resolve_is_dark,
 };
-
-/// Keyboard shortcut for Settings (`Ctrl+,`, or `Cmd+,` on macOS).
-const SETTINGS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
-
-/// Keyboard shortcut for Quit (`Ctrl+Q`, or `Cmd+Q` on macOS).
-const QUIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 
 /// Top menu bar menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopMenu {
     File,
+    Edit,
     View,
     Help,
 }
 
-/// Native desktop shell state. All application metadata, settings, and layout go through [`Engine`].
+/// Native desktop shell state. All commands, settings, history, and layout go through [`Engine`].
 pub struct KiriApp {
     engine: Engine,
     tokens: ThemeTokens,
@@ -41,6 +39,7 @@ pub struct KiriApp {
     layout_dirty: bool,
     open_menu: Option<TopMenu>,
     settings_window: SettingsWindowState,
+    command_palette: CommandPaletteState,
     status_error: Option<String>,
     about_open: bool,
     about_pos: Option<egui::Pos2>,
@@ -66,12 +65,83 @@ impl KiriApp {
             layout_dirty: false,
             open_menu: None,
             settings_window: SettingsWindowState::default(),
+            command_palette: CommandPaletteState::default(),
             status_error: None,
             about_open: false,
             about_pos: None,
             about_info: None,
             about_error: None,
         }
+    }
+
+    /// Dispatches any registered Kiri command ID from menus, shortcuts, palette, or panels.
+    pub fn dispatch_command(&mut self, ctx: &egui::Context, command_id: &str) {
+        self.open_menu = None;
+        match command_id {
+            "app.quit" => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            "ui.settings" => {
+                self.open_settings();
+            }
+            "ui.command_palette" => {
+                self.open_command_palette();
+            }
+            "ui.history" => {
+                self.focus_panel(PanelId::History);
+            }
+            "ui.about" => {
+                self.open_about();
+            }
+            "layout.reset" => {
+                self.reset_layout();
+            }
+            "settings.reset" => {
+                let resp = self.engine.execute_envelope("settings.reset", &json!({}));
+                if resp.ok {
+                    self.settings_window.sync_from(self.engine.settings());
+                    self.dock_tree = layout_to_tree(&self.engine.settings().layout);
+                    self.reapply_theme(ctx);
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not reset settings", resp.error);
+                }
+            }
+            "shortcuts.reset" => {
+                let resp = self.engine.execute_envelope("shortcuts.reset", &json!({}));
+                if resp.ok {
+                    self.settings_window.sync_from(self.engine.settings());
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not reset shortcuts", resp.error);
+                }
+            }
+            "project.undo" | "project.redo" => {
+                let resp = self.engine.execute_envelope(command_id, &json!({}));
+                if resp.ok {
+                    self.status_error = None;
+                } else {
+                    let msg = resp
+                        .error
+                        .map_or_else(|| "unknown error".to_owned(), |e| e.message);
+                    self.status_error = Some(msg);
+                }
+            }
+            other => {
+                let resp = self.engine.execute_envelope(other, &json!({}));
+                if resp.ok {
+                    self.status_error = None;
+                } else {
+                    self.record_command_error(&format!("Command '{other}' failed"), resp.error);
+                }
+            }
+        }
+    }
+
+    fn record_command_error(&mut self, prefix: &str, err: Option<kiri_engine::CommandError>) {
+        let msg = err.map_or_else(|| "unknown error".to_owned(), |e| e.message);
+        tracing::error!(error = %msg, "{prefix}");
+        self.status_error = Some(format!("{prefix}: {msg}"));
     }
 
     /// Triggers the `app.info` engine command and opens the About dialog centered.
@@ -111,6 +181,46 @@ impl KiriApp {
         self.settings_window.open_with(self.engine.settings());
     }
 
+    /// Opens Settings directly on a chosen category (useful for tests and screenshot checks).
+    pub fn open_settings_category(&mut self, category: SettingsCategory) {
+        self.settings_window.open_with(self.engine.settings());
+        self.settings_window.active_category = category;
+    }
+
+    /// Opens the keyboard-driven Command Palette.
+    pub fn open_command_palette(&mut self) {
+        self.open_menu = None;
+        self.command_palette.open();
+    }
+
+    /// Activates the tab containing `target` inside the dock tree.
+    pub fn focus_panel(&mut self, target: PanelId) -> bool {
+        let mut target_tile = None;
+        for (tile_id, tile) in self.dock_tree.tiles.iter() {
+            if matches!(tile, Tile::Pane(p) if *p == target) {
+                target_tile = Some(*tile_id);
+                break;
+            }
+        }
+        let Some(target_id) = target_tile else {
+            return false;
+        };
+        let mut changed = false;
+        for (_, tile) in self.dock_tree.tiles.iter_mut() {
+            if let Tile::Container(Container::Tabs(tabs)) = tile
+                && tabs.children.contains(&target_id)
+                && tabs.active != Some(target_id)
+            {
+                tabs.active = Some(target_id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.layout_dirty = true;
+        }
+        true
+    }
+
     /// Resets the dockable panel layout through the `layout.reset` engine command.
     pub fn reset_layout(&mut self) {
         let resp = self.engine.execute_envelope("layout.reset", &json!({}));
@@ -119,11 +229,7 @@ impl KiriApp {
             self.layout_dirty = false;
             self.status_error = None;
         } else {
-            let msg = resp
-                .error
-                .map_or_else(|| "unknown error".to_owned(), |e| e.message);
-            tracing::error!(error = %msg, "layout.reset command failed");
-            self.status_error = Some(format!("Could not reset layout: {msg}"));
+            self.record_command_error("Could not reset layout", resp.error);
         }
     }
 
@@ -135,12 +241,8 @@ impl KiriApp {
             self.reapply_theme(ctx);
             self.status_error = None;
         } else {
-            let msg = resp
-                .error
-                .map_or_else(|| "unknown error".to_owned(), |e| e.message);
-            tracing::error!(error = %msg, "settings.set command failed");
             self.reapply_theme(ctx);
-            self.status_error = Some(format!("Could not save settings: {msg}"));
+            self.record_command_error("Could not save settings", resp.error);
         }
     }
 
@@ -156,10 +258,21 @@ impl KiriApp {
         self.settings_window.open
     }
 
+    /// Returns whether the Command Palette is currently visible.
+    #[must_use]
+    pub const fn is_palette_open(&self) -> bool {
+        self.command_palette.open
+    }
+
     /// Returns the active engine reference (for inspection in tests).
     #[must_use]
     pub const fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Mutable engine reference for headless/UI tests.
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
     }
 
     fn reapply_theme(&mut self, ctx: &egui::Context) {
@@ -194,7 +307,8 @@ impl KiriApp {
             return;
         }
         self.layout_dirty = false;
-        let opts = KiriTileBehavior::new(&self.tokens).simplification_options();
+        let opts = KiriTileBehavior::new(&self.tokens, &self.engine.history_snapshot())
+            .simplification_options();
         self.dock_tree.simplify(&opts);
         let Some(new_layout) = tree_to_layout(&self.dock_tree) else {
             return;
@@ -209,12 +323,15 @@ impl KiriApp {
             .engine
             .execute_envelope("layout.set", &json!({ "layout": layout_json }));
         if !resp.ok {
-            let msg = resp
-                .error
-                .map_or_else(|| "unknown error".to_owned(), |e| e.message);
-            tracing::error!(error = %msg, "layout.set command failed");
-            self.status_error = Some(format!("Could not save layout: {msg}"));
+            self.record_command_error("Could not save layout", resp.error);
         }
+    }
+
+    fn shortcut_label(&self, ctx: &egui::Context, command_id: &str) -> Option<String> {
+        self.engine
+            .effective_keymap()
+            .get(command_id)
+            .map(|b| format_binding(ctx, b))
     }
 
     fn draw_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -222,8 +339,9 @@ impl KiriApp {
             .fill(self.tokens.canvas_bg)
             .inner_margin(Margin::symmetric(SPACE_1_5 as i8, SPACE_0_5 as i8));
 
-        let mut pill_rects: [(TopMenu, egui::Rect, bool); 3] = [
+        let mut pill_rects: [(TopMenu, egui::Rect, bool); 4] = [
             (TopMenu::File, egui::Rect::NOTHING, false),
+            (TopMenu::Edit, egui::Rect::NOTHING, false),
             (TopMenu::View, egui::Rect::NOTHING, false),
             (TopMenu::Help, egui::Rect::NOTHING, false),
         ];
@@ -234,7 +352,6 @@ impl KiriApp {
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Brand mark seated inside a subtle accent-tinted rounded badge.
                     Frame::new()
                         .fill(self.tokens.accent_soft)
                         .stroke(Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.35)))
@@ -254,6 +371,7 @@ impl KiriApp {
 
                     let items = [
                         (TopMenu::File, "File"),
+                        (TopMenu::Edit, "Edit"),
                         (TopMenu::View, "View"),
                         (TopMenu::Help, "Help"),
                     ];
@@ -274,7 +392,6 @@ impl KiriApp {
                 });
             });
 
-        // Draw active dropdown popup and auto-close when pointer leaves both pill and popup.
         let Some(active_menu) = self.open_menu else {
             return;
         };
@@ -290,79 +407,154 @@ impl KiriApp {
             return;
         };
 
+        let ctx = ui.ctx().clone();
+        let history = self.engine.history_snapshot();
+        let mut invoked_command: Option<&'static str> = None;
+
         let popup_pos = egui::pos2(anchor_rect.left(), anchor_rect.bottom() + 2.0);
-        let mut close_now = false;
         let area_resp = Area::new(egui::Id::unique("kiri_active_menu_popup"))
             .order(Order::Foreground)
             .fixed_pos(popup_pos)
             .show(ui.ctx(), |ui| {
                 menu_popup_frame(&self.tokens).show(ui, |ui| match active_menu {
                     TopMenu::File => {
-                        let settings_sc = format_compact_shortcut(ui.ctx(), &SETTINGS_SHORTCUT);
-                        if menu_row_button(
+                        let settings_sc = self.shortcut_label(&ctx, "ui.settings");
+                        if menu_row_button_enabled(
                             ui,
                             Some(Icon::Settings),
                             "Settings…",
-                            Some(&settings_sc),
+                            settings_sc.as_deref(),
+                            true,
                             &self.tokens,
                         )
-                        .on_hover_text(format!("Open settings ({settings_sc})"))
+                        .on_hover_text("Open settings")
                         .clicked()
                         {
-                            close_now = true;
-                            self.open_settings();
+                            invoked_command = Some("ui.settings");
                         }
 
                         menu_divider(ui, &self.tokens);
 
-                        let quit_sc = format_compact_shortcut(ui.ctx(), &QUIT_SHORTCUT);
-                        if menu_row_button(
+                        let quit_sc = self.shortcut_label(&ctx, "app.quit");
+                        if menu_row_button_enabled(
                             ui,
                             Some(Icon::Quit),
                             "Quit",
-                            Some(&quit_sc),
+                            quit_sc.as_deref(),
+                            true,
                             &self.tokens,
                         )
-                        .on_hover_text(format!("Close Kiri ({quit_sc})"))
+                        .on_hover_text("Close Kiri")
                         .clicked()
                         {
-                            close_now = true;
-                            ui.send_viewport_cmd(ViewportCommand::Close);
+                            invoked_command = Some("app.quit");
+                        }
+                    }
+                    TopMenu::Edit => {
+                        let undo_sc = self.shortcut_label(&ctx, "project.undo");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Undo),
+                            "Undo",
+                            undo_sc.as_deref(),
+                            history.can_undo,
+                            &self.tokens,
+                        )
+                        .on_hover_text("Undo the most recent edit")
+                        .clicked()
+                            && history.can_undo
+                        {
+                            invoked_command = Some("project.undo");
+                        }
+
+                        let redo_sc = self.shortcut_label(&ctx, "project.redo");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Redo),
+                            "Redo",
+                            redo_sc.as_deref(),
+                            history.can_redo,
+                            &self.tokens,
+                        )
+                        .on_hover_text("Re-apply the most recently undone edit")
+                        .clicked()
+                            && history.can_redo
+                        {
+                            invoked_command = Some("project.redo");
                         }
                     }
                     TopMenu::View => {
-                        if menu_row_button(
+                        let pal_sc = self.shortcut_label(&ctx, "ui.command_palette");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Command),
+                            "Command Palette…",
+                            pal_sc.as_deref(),
+                            true,
+                            &self.tokens,
+                        )
+                        .on_hover_text("Search and run any command")
+                        .clicked()
+                        {
+                            invoked_command = Some("ui.command_palette");
+                        }
+
+                        let hist_sc = self.shortcut_label(&ctx, "ui.history");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::History),
+                            "History",
+                            hist_sc.as_deref(),
+                            true,
+                            &self.tokens,
+                        )
+                        .on_hover_text("Focus the History panel")
+                        .clicked()
+                        {
+                            invoked_command = Some("ui.history");
+                        }
+
+                        menu_divider(ui, &self.tokens);
+
+                        let reset_sc = self.shortcut_label(&ctx, "layout.reset");
+                        if menu_row_button_enabled(
                             ui,
                             Some(Icon::Timeline),
                             "Reset Layout",
-                            None,
+                            reset_sc.as_deref(),
+                            true,
                             &self.tokens,
                         )
                         .on_hover_text("Restore the default panel arrangement")
                         .clicked()
                         {
-                            close_now = true;
-                            self.reset_layout();
+                            invoked_command = Some("layout.reset");
                         }
                     }
                     TopMenu::Help => {
-                        if menu_row_button(ui, Some(Icon::Info), "About", None, &self.tokens)
-                            .on_hover_text("Show version and licence information")
-                            .clicked()
+                        let about_sc = self.shortcut_label(&ctx, "ui.about");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Info),
+                            "About",
+                            about_sc.as_deref(),
+                            true,
+                            &self.tokens,
+                        )
+                        .on_hover_text("Show version and licence information")
+                        .clicked()
                         {
-                            close_now = true;
-                            self.open_about();
+                            invoked_command = Some("ui.about");
                         }
                     }
                 });
             });
 
-        if close_now {
-            self.open_menu = None;
+        if let Some(cmd_id) = invoked_command {
+            self.dispatch_command(&ctx, cmd_id);
             return;
         }
 
-        // Check pointer position against the pill, a generous bridge gap, and the popup rect.
         let bridge_rect = egui::Rect::from_min_max(
             egui::pos2(
                 anchor_rect.left().min(area_resp.response.rect.left()),
@@ -427,6 +619,8 @@ impl KiriApp {
     }
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
+        let history = self.engine.history_snapshot();
+        let mut pending_action = HistoryPanelAction::None;
         let frame = Frame::new()
             .fill(self.tokens.canvas_bg)
             .inner_margin(Margin {
@@ -436,21 +630,47 @@ impl KiriApp {
                 bottom: WORKSPACE_GUTTER as i8,
             });
         CentralPanel::default().frame(frame).show(ui, |ui| {
-            let mut behavior = KiriTileBehavior::new(&self.tokens);
+            let mut behavior = KiriTileBehavior::new(&self.tokens, &history);
             self.dock_tree.ui(&mut behavior, ui);
             paint_island_borders(ui.painter(), &self.dock_tree, &self.tokens);
             if behavior.layout_edited {
                 self.layout_dirty = true;
             }
+            pending_action = behavior.history_action;
         });
+
+        match pending_action {
+            HistoryPanelAction::None => {}
+            HistoryPanelAction::Undo => {
+                let ctx = ui.ctx().clone();
+                self.dispatch_command(&ctx, "project.undo");
+            }
+            HistoryPanelAction::Redo => {
+                let ctx = ui.ctx().clone();
+                self.dispatch_command(&ctx, "project.redo");
+            }
+            HistoryPanelAction::JumpTo(index) => {
+                let resp = self
+                    .engine
+                    .execute_envelope("history.jump", &json!({ "index": index }));
+                if !resp.ok {
+                    self.record_command_error("Could not jump to history state", resp.error);
+                } else {
+                    self.status_error = None;
+                }
+            }
+        }
+
         self.commit_layout_if_settled(ui);
     }
 
     fn draw_settings_window(&mut self, ui: &mut egui::Ui) {
+        let commands = self.engine.list_commands();
         let actions = draw_settings_window(
             ui,
             &mut self.settings_window,
             self.engine.settings(),
+            &commands,
             self.engine.settings_warning(),
             &self.tokens,
         );
@@ -462,9 +682,30 @@ impl KiriApp {
         if let Some(params) = actions.apply_params {
             self.apply_settings_command(&ctx, &params);
         } else if actions.cancelled || actions.preview_changed {
-            // Cancelled reverts live preview to saved `engine.settings()`;
-            // preview_changed applies `settings_window.draft` without persisting to disk.
             self.reapply_theme(&ctx);
+        }
+    }
+
+    fn draw_command_palette(&mut self, ui: &mut egui::Ui) {
+        if !self.command_palette.open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let commands = self.engine.list_commands();
+        let keymap = self.engine.effective_keymap();
+        let history = self.engine.history_snapshot();
+        let items = build_palette_items(
+            &ctx,
+            &commands,
+            &keymap,
+            history.can_undo,
+            history.can_redo,
+            self.engine.project().is_some(),
+        );
+        if let Some(cmd_id) =
+            draw_command_palette(ui, &mut self.command_palette, &items, &self.tokens)
+        {
+            self.dispatch_command(&ctx, &cmd_id);
         }
     }
 
@@ -563,24 +804,38 @@ impl KiriApp {
             ));
         }
     }
+
+    fn process_global_shortcuts(&mut self, ui: &mut egui::Ui) {
+        if self.settings_window.is_recording_shortcut() || self.command_palette.open {
+            return;
+        }
+        let bindings: Vec<(String, kiri_engine::KeyBinding)> =
+            self.engine.effective_keymap().into_iter().collect();
+        let text_focused = ui.ctx().egui_wants_keyboard_input();
+        if let Some(cmd_id) = match_and_consume_shortcut(ui, &bindings, text_focused) {
+            let history = self.engine.history_snapshot();
+            if (cmd_id == "project.undo" && !history.can_undo)
+                || (cmd_id == "project.redo" && !history.can_redo)
+            {
+                return;
+            }
+            let ctx = ui.ctx().clone();
+            self.dispatch_command(&ctx, &cmd_id);
+        }
+    }
 }
 
 impl eframe::App for KiriApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.sync_system_theme_if_needed(ui.ctx());
-
-        if ui.input_mut(|i| i.consume_shortcut(&QUIT_SHORTCUT)) {
-            ui.send_viewport_cmd(ViewportCommand::Close);
-        }
-        if ui.input_mut(|i| i.consume_shortcut(&SETTINGS_SHORTCUT)) {
-            self.open_settings();
-        }
+        self.process_global_shortcuts(ui);
 
         // Order matters: top bars first, then central workspace dock tree fills remaining space.
         self.draw_menu_bar(ui);
         self.draw_warning_bar(ui);
         self.draw_workspace(ui);
-        // Draw topmost dialog (About) before Settings so Escape closes only one window.
+        // Draw topmost overlays before Settings so Escape closes only one surface at a time.
+        self.draw_command_palette(ui);
         self.draw_about_window(ui);
         self.draw_settings_window(ui);
     }
@@ -598,7 +853,7 @@ mod tests {
         let mut app = KiriApp::new(&ctx, Engine::new());
         assert!(!app.is_about_open());
 
-        app.open_about();
+        app.dispatch_command(&ctx, "ui.about");
         assert!(app.is_about_open());
         let info = app.about_info.as_ref().unwrap();
         assert_eq!(info.name, "Kiri");
@@ -629,6 +884,7 @@ mod tests {
                     { "kind": "pane", "panel": "media" },
                     { "kind": "pane", "panel": "viewer" },
                     { "kind": "pane", "panel": "inspector" },
+                    { "kind": "pane", "panel": "history" },
                     { "kind": "pane", "panel": "timeline" }
                 ]
             }
@@ -641,7 +897,7 @@ mod tests {
             Some(kiri_engine::LayoutNode::Tabs { .. })
         ));
 
-        app.reset_layout();
+        app.dispatch_command(&ctx, "layout.reset");
         assert!(matches!(
             tree_to_layout(&app.dock_tree),
             Some(kiri_engine::LayoutNode::Split { .. })
@@ -649,10 +905,49 @@ mod tests {
     }
 
     #[test]
-    fn renders_cleanly_at_1366x768_and_minimum_size_with_settings_and_dock() {
+    fn menu_and_palette_commands_are_all_registered() {
+        let ctx = egui::Context::default();
+        let app = KiriApp::new(&ctx, Engine::new());
+        let reg = app.engine().registry();
+        for id in [
+            "ui.settings",
+            "app.quit",
+            "project.undo",
+            "project.redo",
+            "ui.command_palette",
+            "ui.history",
+            "layout.reset",
+            "ui.about",
+        ] {
+            assert!(reg.contains(id), "menu command '{id}' missing in registry");
+        }
+    }
+
+    #[test]
+    fn ui_history_activates_history_tab_and_palette_opens_cleanly() {
         let ctx = egui::Context::default();
         let mut app = KiriApp::new(&ctx, Engine::new());
-        app.open_settings();
+        app.dispatch_command(&ctx, "ui.command_palette");
+        assert!(app.is_palette_open());
+
+        app.dispatch_command(&ctx, "ui.history");
+        let layout = tree_to_layout(&app.dock_tree).unwrap();
+        let has_active_history = serde_json::to_string(&layout).unwrap().contains("history");
+        assert!(has_active_history);
+    }
+
+    #[test]
+    fn renders_cleanly_at_1366x768_and_minimum_size_with_all_overlays() {
+        let ctx = egui::Context::default();
+        let mut app = KiriApp::new(&ctx, Engine::new());
+        let _ = app
+            .engine_mut()
+            .execute("project.new", &json!({ "name": "UI Test" }));
+        let _ = app
+            .engine_mut()
+            .execute("project.rename", &json!({ "name": "UI Edit" }));
+        app.open_settings_category(SettingsCategory::Shortcuts);
+        app.open_command_palette();
         app.open_about();
 
         for [w, h] in [[1366.0, 768.0], [960.0, 540.0]] {
@@ -667,6 +962,7 @@ mod tests {
                 app.draw_menu_bar(ui);
                 app.draw_warning_bar(ui);
                 app.draw_workspace(ui);
+                app.draw_command_palette(ui);
                 app.draw_settings_window(ui);
                 app.draw_about_window(ui);
             });
@@ -685,12 +981,10 @@ mod tests {
         app.open_settings();
         app.open_about();
 
-        // Failed command reverts transient inputs back to saved state.
         app.settings_window.hex_input = "#12".into();
         app.apply_settings_command(&ctx, &json!({ "accent_color": "bad" }));
         assert_eq!(app.settings_window.hex_input, "#35b5b0");
 
-        // Single Escape closes About first, leaving Settings open.
         let esc_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

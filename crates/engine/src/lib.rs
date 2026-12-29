@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod engine;
 pub mod error;
+pub mod media_ops;
 pub mod recovery;
 pub mod registry;
 pub mod settings_storage;
@@ -17,18 +18,27 @@ pub use engine::{
 };
 pub use error::EngineError;
 pub use kiri_core::{
-    AccentColor, BatchResponse, BatchStep, BatchStepResult, Clip, ClipId, CommandDescriptor,
+    AccentColor, BatchResponse, BatchStep, BatchStepResult, BinId, Clip, ClipId, CommandDescriptor,
     CommandError, CommandResponse, CommandScope, DEFAULT_ACCENT_HEX,
-    DEFAULT_AUTOSAVE_INTERVAL_SECS, DEFAULT_AUTOSAVE_VERSIONS, DEFAULT_UI_SCALE, EditorTheme,
-    ErrorCode, FrameRate, HistoryEntry, HistorySnapshot, KeyBinding, LayoutAxis, LayoutNode,
-    MAX_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_VERSIONS, MAX_COMMAND_ID_LEN, MAX_RECENT_PROJECTS,
-    MAX_SHORTCUT_OVERRIDES, MAX_SHORTCUT_STRING_LEN, MAX_UI_SCALE, MIN_AUTOSAVE_INTERVAL_SECS,
-    MIN_AUTOSAVE_VERSIONS, MIN_PROJECT_SCHEMA_VERSION, MIN_UI_SCALE, PROJECT_SCHEMA_VERSION,
-    PanelId, ProjectSummary, SETTINGS_SCHEMA_VERSION, Sequence, SequenceId, Settings,
-    ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind, default_keymap, find_conflicts,
-    normalize_key_name, resolve_keymap, validate_autosave_interval, validate_autosave_versions,
-    validate_shortcut_overrides,
+    DEFAULT_AUTOSAVE_INTERVAL_SECS, DEFAULT_AUTOSAVE_VERSIONS, DEFAULT_STILL_DURATION_SECS,
+    DEFAULT_THUMBNAIL_CACHE_MB, DEFAULT_UI_SCALE, EditorTheme, ErrorCode, FrameRate, HistoryEntry,
+    HistorySnapshot, KeyBinding, LayoutAxis, LayoutNode, MAX_AUTOSAVE_INTERVAL_SECS,
+    MAX_AUTOSAVE_VERSIONS, MAX_BINS_PER_PROJECT, MAX_COMMAND_ID_LEN, MAX_MEDIA_ITEMS_PER_PROJECT,
+    MAX_RECENT_PROJECTS, MAX_SHORTCUT_OVERRIDES, MAX_SHORTCUT_STRING_LEN, MAX_THUMBNAIL_CACHE_MB,
+    MAX_UI_SCALE, MIN_AUTOSAVE_INTERVAL_SECS, MIN_AUTOSAVE_VERSIONS, MIN_PROJECT_SCHEMA_VERSION,
+    MIN_THUMBNAIL_CACHE_MB, MIN_UI_SCALE, MediaBin, MediaId, MediaItem, MediaKind, MediaLabel,
+    MediaMetadata, MediaSortField, MediaViewMode, PROJECT_SCHEMA_VERSION, PanelId, ProjectSummary,
+    SETTINGS_SCHEMA_VERSION, Sequence, SequenceId, Settings, ShortcutConflict, SortOrder,
+    ThemeMode, Tick, Track, TrackId, TrackKind, default_keymap, find_conflicts, normalize_key_name,
+    resolve_keymap, validate_autosave_interval, validate_autosave_versions,
+    validate_shortcut_overrides, validate_thumbnail_cache_mb,
 };
+pub use kiri_media::{
+    CacheStats, ImportErrorEntry, ImportJobEvent, ImportJobHandle, MediaError, ProbedImportItem,
+    ThumbnailCache, ThumbnailEvent, ThumbnailImage, ThumbnailJob, ThumbnailRequest,
+    ThumbnailWorker, resolve_media_tool, spawn_import_job,
+};
+pub use media_ops::{MediaQuery, filter_and_sort_media, is_media_offline};
 pub use recovery::{
     AUTOSAVE_DIR_NAME, AutosaveVersion, JOURNAL_DIR_NAME, JournalEntry, MAX_JOURNAL_FILE_BYTES,
     RecoveryCandidate, append_journal_entry, autosave_dir, clear_journal, journal_file_path,

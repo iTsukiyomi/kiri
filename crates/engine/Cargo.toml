@@ -8,6 +8,7 @@ description = "Headless editing, query, storage, and render API for Kiri."
 
 [dependencies]
 kiri-core.workspace = true
+kiri-media.workspace = true
 kiri-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true

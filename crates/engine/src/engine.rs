@@ -4,14 +4,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kiri_core::{
     AccentColor, BatchResponse, BatchStep, BatchStepResult, Clip, ClipId, CommandDescriptor,
     CommandResponse, DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, HistorySnapshot,
-    KeyBinding, LayoutNode, PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary, Sequence,
-    SequenceId, Settings, ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind, UndoStack,
-    default_keymap, find_conflicts, resolve_keymap,
+    KeyBinding, LayoutNode, MediaId, PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary,
+    Sequence, SequenceId, Settings, ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind,
+    UndoStack, default_keymap, find_conflicts, resolve_keymap,
 };
+use kiri_media::ThumbnailCache;
 use kiri_render::{FrameBuffer, render_empty_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,22 +110,30 @@ pub struct Engine {
     settings_warning: Option<String>,
     journal_seq: u64,
     last_autosave_ms: u64,
+    pub(crate) next_media_seq: u64,
+    pub(crate) next_bin_seq: u64,
+    thumb_cache: Arc<Mutex<ThumbnailCache>>,
 }
 
 impl Default for Engine {
     fn default() -> Self {
+        let settings = Settings::default();
+        let max_bytes = u64::from(settings.thumbnail_cache_mb).saturating_mul(1024 * 1024);
         Self {
             registry: CommandRegistry::new(),
             project: None,
             project_path: None,
             project_dirty: false,
             undo: UndoStack::new(),
-            settings: Settings::default(),
+            settings,
             settings_path: None,
             data_dir: None,
             settings_warning: None,
             journal_seq: 0,
             last_autosave_ms: 0,
+            next_media_seq: 1,
+            next_bin_seq: 1,
+            thumb_cache: Arc::new(Mutex::new(ThumbnailCache::new(None, max_bytes))),
         }
     }
 }
@@ -145,6 +155,8 @@ impl Engine {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
+        let cache_dir = data_dir.as_ref().map(|d| d.join("thumbnails"));
+        let max_bytes = u64::from(outcome.settings.thumbnail_cache_mb).saturating_mul(1024 * 1024);
         Self {
             registry: CommandRegistry::new(),
             project: None,
@@ -157,14 +169,26 @@ impl Engine {
             settings_warning: outcome.warning,
             journal_seq: 0,
             last_autosave_ms: 0,
+            next_media_seq: 1,
+            next_bin_seq: 1,
+            thumb_cache: Arc::new(Mutex::new(ThumbnailCache::new(cache_dir, max_bytes))),
         }
     }
 
-    /// Overrides the directory used for rolling autosave files and crash-recovery journals.
+    /// Overrides the directory used for rolling autosave files, recovery journals, and thumbnails.
     #[must_use]
     pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        let cache_dir = Some(dir.join("thumbnails"));
+        let max_bytes = u64::from(self.settings.thumbnail_cache_mb).saturating_mul(1024 * 1024);
+        self.thumb_cache = Arc::new(Mutex::new(ThumbnailCache::new(cache_dir, max_bytes)));
         self.data_dir = Some(dir);
         self
+    }
+
+    /// Returns the shared bounded thumbnail cache backing both CLI and UI workers.
+    #[must_use]
+    pub fn thumbnail_cache(&self) -> Arc<Mutex<ThumbnailCache>> {
+        Arc::clone(&self.thumb_cache)
     }
 
     /// Returns a reference to the command registry.
@@ -356,7 +380,14 @@ impl Engine {
     /// # Errors
     /// Returns [`EngineError`] if loading or validation fails.
     pub fn open_project(&mut self, path: &Path) -> Result<ProjectSummary, EngineError> {
-        let project = load_project_file(path)?;
+        let mut project = load_project_file(path)?;
+        // Refresh offline flags immediately on open so moved/deleted media is clearly surfaced.
+        let statuses: Vec<(MediaId, bool)> = project
+            .media
+            .iter()
+            .map(|m| (m.id.clone(), crate::media_ops::is_media_offline(m)))
+            .collect();
+        let _ = project.apply_offline_statuses(&statuses);
         let summary = project.summary(false, false);
         let label = format!("Open \"{}\"", project.name);
         self.undo.reset_to("project.open", &label, project.clone());
@@ -508,6 +539,21 @@ impl Engine {
             completed_steps,
             failed_step: None,
             results,
+        }
+    }
+
+    pub(crate) fn apply_project_edit_public(
+        &mut self,
+        command_id: &str,
+        label: String,
+        updated: Project,
+    ) {
+        self.apply_project_edit(command_id, label, updated);
+    }
+
+    pub(crate) fn apply_offline_statuses_internal(&mut self, statuses: &[(MediaId, bool)]) {
+        if let Some(project) = self.project.as_mut() {
+            let _ = project.apply_offline_statuses(statuses);
         }
     }
 
@@ -984,6 +1030,7 @@ impl Engine {
             shortcuts: Option<BTreeMap<String, Option<String>>>,
             autosave_interval_secs: Option<u32>,
             autosave_versions_to_keep: Option<u32>,
+            thumbnail_cache_mb: Option<u32>,
         }
         let parsed: Params = parse_params(params)?;
         let mut next = self.settings.clone();
@@ -1013,14 +1060,25 @@ impl Engine {
         if let Some(versions) = parsed.autosave_versions_to_keep {
             next = next.with_autosave_versions(versions)?;
         }
+        if let Some(cache_mb) = parsed.thumbnail_cache_mb {
+            next = next.with_thumbnail_cache_mb(cache_mb)?;
+        }
 
         self.commit_settings(next)?;
+        let max_bytes = u64::from(self.settings.thumbnail_cache_mb).saturating_mul(1024 * 1024);
+        if let Ok(mut guard) = self.thumb_cache.lock() {
+            guard.set_max_disk_bytes(max_bytes);
+        }
         to_json_value(&self.settings)
     }
 
     pub(crate) fn dispatch_settings_reset(&mut self, params: &Value) -> Result<Value, EngineError> {
         ensure_no_extra_keys(params, &[])?;
         self.commit_settings(Settings::default())?;
+        let max_bytes = u64::from(self.settings.thumbnail_cache_mb).saturating_mul(1024 * 1024);
+        if let Ok(mut guard) = self.thumb_cache.lock() {
+            guard.set_max_disk_bytes(max_bytes);
+        }
         to_json_value(&self.settings)
     }
 
@@ -1151,11 +1209,11 @@ const fn default_fps_den() -> u32 {
     1
 }
 
-fn parse_params<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, EngineError> {
+pub(crate) fn parse_params<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, EngineError> {
     T::deserialize(params).map_err(|err| EngineError::InvalidParams(err.to_string()))
 }
 
-fn ensure_no_extra_keys(params: &Value, allowed: &[&str]) -> Result<(), EngineError> {
+pub(crate) fn ensure_no_extra_keys(params: &Value, allowed: &[&str]) -> Result<(), EngineError> {
     let map = params
         .as_object()
         .ok_or_else(|| EngineError::InvalidParams("params must be a JSON object".into()))?;
@@ -1169,6 +1227,6 @@ fn ensure_no_extra_keys(params: &Value, allowed: &[&str]) -> Result<(), EngineEr
     Ok(())
 }
 
-fn to_json_value<T: Serialize>(value: &T) -> Result<Value, EngineError> {
+pub(crate) fn to_json_value<T: Serialize>(value: &T) -> Result<Value, EngineError> {
     serde_json::to_value(value).map_err(|err| EngineError::Internal(err.to_string()))
 }

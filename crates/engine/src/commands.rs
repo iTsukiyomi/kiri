@@ -818,6 +818,446 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
             }),
         },
         CommandDescriptor {
+            id: "ui.import_media".into(),
+            title: "Import Media…".into(),
+            description: "Opens the system picker to import video, audio, or image files.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.import_folder".into(),
+            title: "Import Folder…".into(),
+            description: "Opens the system picker to import a folder of media recursively.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "media.import".into(),
+            title: "Import Media Paths".into(),
+            description: "Discovers files, folders, and image sequences, probes metadata (including VFR), and adds them to the project library.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["paths"],
+                "additionalProperties": false,
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "bin_id": { "type": ["string", "null"] },
+                    "recursive": { "type": "boolean" },
+                    "detect_sequences": { "type": "boolean" }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["imported_ids", "skipped", "errors", "total_imported", "total_failed", "truncated", "project"],
+                "properties": {
+                    "imported_ids": { "type": "array", "items": { "type": "string" } },
+                    "skipped": { "type": "array", "items": { "type": "string" } },
+                    "errors": { "type": "array", "items": { "type": "object" } },
+                    "total_imported": { "type": "integer", "minimum": 0 },
+                    "total_failed": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.commit_import".into(),
+            title: "Commit Probed Media".into(),
+            description: "Commits pre-probed media items (from background import workers) into the project library.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["items"],
+                "additionalProperties": false,
+                "properties": {
+                    "items": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
+                    "bin_id": { "type": ["string", "null"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["imported_ids", "skipped", "total_imported", "project"],
+                "properties": {
+                    "imported_ids": { "type": "array", "items": { "type": "string" } },
+                    "skipped": { "type": "array", "items": { "type": "string" } },
+                    "total_imported": { "type": "integer", "minimum": 0 },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.list".into(),
+            title: "List Media".into(),
+            description: "Lists, filters, searches, and sorts media items and bins in the active project.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "bin_id": { "type": ["string", "null"] },
+                    "include_subbins": { "type": "boolean" },
+                    "search": { "type": "string" },
+                    "label": { "type": ["string", "null"], "enum": ["none", "teal", "cobalt", "amber", "rose", "iris", "sage", null] },
+                    "kind": { "type": ["string", "null"], "enum": ["video", "audio", "image", "image_sequence", null] },
+                    "offline_only": { "type": "boolean" },
+                    "sort_by": { "type": "string", "enum": ["name", "date_added", "duration", "kind", "label", "resolution", "frame_rate", "file_size"] },
+                    "sort_order": { "type": "string", "enum": ["asc", "desc"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["items", "bins", "total_count"],
+                "properties": {
+                    "items": { "type": "array", "items": { "type": "object" } },
+                    "bins": { "type": "array", "items": { "type": "object" } },
+                    "total_count": { "type": "integer", "minimum": 0 }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.info".into(),
+            title: "Media Info".into(),
+            description: "Returns full metadata, VFR detection, and offline state for one media item.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "media.remove".into(),
+            title: "Remove Media".into(),
+            description: "Removes media items from the project library without deleting source files.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_ids"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["removed", "project"],
+                "properties": {
+                    "removed": { "type": "integer", "minimum": 0 },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.move".into(),
+            title: "Move Media to Bin".into(),
+            description: "Moves media items into a bin (or root when bin_id is null).".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_ids", "bin_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "bin_id": { "type": ["string", "null"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["moved", "project"],
+                "properties": {
+                    "moved": { "type": "integer", "minimum": 0 },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.set_label".into(),
+            title: "Set Media Label".into(),
+            description: "Assigns a colour label to one or more media items.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_ids", "label"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "label": { "type": "string", "enum": ["none", "teal", "cobalt", "amber", "rose", "iris", "sage"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["updated", "project"],
+                "properties": {
+                    "updated": { "type": "integer", "minimum": 0 },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.check_offline".into(),
+            title: "Check Offline Media".into(),
+            description: "Checks whether imported media source files exist on disk and refreshes offline flags.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "media_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["checked", "offline_ids", "online_ids"],
+                "properties": {
+                    "checked": { "type": "integer", "minimum": 0 },
+                    "offline_ids": { "type": "array", "items": { "type": "string" } },
+                    "online_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.relink".into(),
+            title: "Relink Media".into(),
+            description: "Relinks an offline or moved media item to a new file path and re-probes metadata.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_id", "path"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_id": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["media_id", "path", "project"],
+                "properties": {
+                    "media_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.probe".into(),
+            title: "Probe Media File".into(),
+            description: "Probes container, codec, dimensions, rational frame rate, duration, and VFR timing for a file.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["path", "kind", "metadata"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "metadata": { "type": "object" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.thumbnail".into(),
+            title: "Generate Media Thumbnail".into(),
+            description: "Generates or fetches a cached thumbnail frame for a media item or path.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "media_id": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 },
+                    "max_width": { "type": "integer", "minimum": 16, "maximum": 512 },
+                    "max_height": { "type": "integer", "minimum": 16, "maximum": 512 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["cached", "width", "height", "byte_len"],
+                "properties": {
+                    "cached": { "type": "boolean" },
+                    "width": { "type": "integer", "minimum": 0 },
+                    "height": { "type": "integer", "minimum": 0 },
+                    "byte_len": { "type": "integer", "minimum": 0 },
+                    "cache_path": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.cache_stats".into(),
+            title: "Thumbnail Cache Stats".into(),
+            description: "Returns entry count, byte usage, limit, and directory for the thumbnail cache.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["entry_count", "total_bytes", "max_bytes"],
+                "properties": {
+                    "entry_count": { "type": "integer", "minimum": 0 },
+                    "total_bytes": { "type": "integer", "minimum": 0 },
+                    "max_bytes": { "type": "integer", "minimum": 0 },
+                    "cache_dir": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "media.cache_clear".into(),
+            title: "Clear Thumbnail Cache".into(),
+            description: "Removes all cached thumbnail images from memory and disk.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["entry_count", "total_bytes", "max_bytes"],
+                "properties": {
+                    "entry_count": { "type": "integer", "minimum": 0 },
+                    "total_bytes": { "type": "integer", "minimum": 0 },
+                    "max_bytes": { "type": "integer", "minimum": 0 },
+                    "cache_dir": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "bin.create".into(),
+            title: "Create Bin".into(),
+            description: "Creates a new folder (bin) in the project media library.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "parent_id": { "type": ["string", "null"] },
+                    "label": { "type": "string", "enum": ["none", "teal", "cobalt", "amber", "rose", "iris", "sage"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["bin_id", "project"],
+                "properties": {
+                    "bin_id": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "bin.rename".into(),
+            title: "Rename Bin".into(),
+            description: "Renames an existing media bin.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["bin_id", "name"],
+                "additionalProperties": false,
+                "properties": {
+                    "bin_id": { "type": "string", "minLength": 1 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }),
+            result_schema: project_summary_schema(),
+        },
+        CommandDescriptor {
+            id: "bin.remove".into(),
+            title: "Remove Bin".into(),
+            description: "Removes a bin while safely moving nested bins and media to its parent.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["bin_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "bin_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: project_summary_schema(),
+        },
+        CommandDescriptor {
+            id: "bin.set_label".into(),
+            title: "Set Bin Label".into(),
+            description: "Assigns a colour label to a media bin.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["bin_id", "label"],
+                "additionalProperties": false,
+                "properties": {
+                    "bin_id": { "type": "string", "minLength": 1 },
+                    "label": { "type": "string", "enum": ["none", "teal", "cobalt", "amber", "rose", "iris", "sage"] }
+                }
+            }),
+            result_schema: project_summary_schema(),
+        },
+        CommandDescriptor {
             id: "ui.about".into(),
             title: "About Kiri".into(),
             description: "Shows version, licence, and project schema information.".into(),
@@ -874,7 +1314,8 @@ fn settings_schema() -> serde_json::Value {
             "shortcuts": shortcuts_override_schema(),
             "autosave_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
             "autosave_versions_to_keep": { "type": "integer", "minimum": 1, "maximum": 50 },
-            "recent_projects": { "type": "array", "items": { "type": "string" } }
+            "recent_projects": { "type": "array", "items": { "type": "string" } },
+            "thumbnail_cache_mb": { "type": "integer", "minimum": 16, "maximum": 4096 }
         }
     })
 }
@@ -976,6 +1417,8 @@ fn project_summary_schema() -> serde_json::Value {
             "sequence_count": { "type": "integer", "minimum": 0 },
             "track_count": { "type": "integer", "minimum": 0 },
             "clip_count": { "type": "integer", "minimum": 0 },
+            "media_count": { "type": "integer", "minimum": 0 },
+            "bin_count": { "type": "integer", "minimum": 0 },
             "can_undo": { "type": "boolean" },
             "can_redo": { "type": "boolean" }
         }

@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use egui::{Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, StrokeKind, Vec2};
 use kiri_engine::{
     AccentColor, CommandDescriptor, DEFAULT_ACCENT_HEX, DEFAULT_AUTOSAVE_INTERVAL_SECS,
-    DEFAULT_AUTOSAVE_VERSIONS, EditorTheme, MAX_AUTOSAVE_VERSIONS, MAX_UI_SCALE,
-    MIN_AUTOSAVE_VERSIONS, MIN_UI_SCALE, Settings, ThemeMode, default_keymap, find_conflicts,
-    resolve_keymap,
+    DEFAULT_AUTOSAVE_VERSIONS, DEFAULT_THUMBNAIL_CACHE_MB, EditorTheme, MAX_AUTOSAVE_VERSIONS,
+    MAX_THUMBNAIL_CACHE_MB, MAX_UI_SCALE, MIN_AUTOSAVE_VERSIONS, MIN_THUMBNAIL_CACHE_MB,
+    MIN_UI_SCALE, Settings, ThemeMode, default_keymap, find_conflicts, resolve_keymap,
 };
 
 use crate::icons::{Icon, icon_widget, paint_icon};
@@ -31,12 +31,18 @@ pub enum SettingsCategory {
     #[default]
     Application,
     Project,
+    Media,
     Shortcuts,
 }
 
 impl SettingsCategory {
     /// All currently implemented categories in sidebar order.
-    pub const ALL: [Self; 3] = [Self::Application, Self::Project, Self::Shortcuts];
+    pub const ALL: [Self; 4] = [
+        Self::Application,
+        Self::Project,
+        Self::Media,
+        Self::Shortcuts,
+    ];
 
     /// Display label in the sidebar.
     #[must_use]
@@ -44,6 +50,7 @@ impl SettingsCategory {
         match self {
             Self::Application => "Application",
             Self::Project => "Project",
+            Self::Media => "Media",
             Self::Shortcuts => "Shortcuts",
         }
     }
@@ -54,6 +61,7 @@ impl SettingsCategory {
         match self {
             Self::Application => Icon::Settings,
             Self::Project => Icon::Save,
+            Self::Media => Icon::Media,
             Self::Shortcuts => Icon::Keyboard,
         }
     }
@@ -69,6 +77,7 @@ pub struct SettingsActions {
     /// Set when the dialog is closed via `×` or `Escape` (revert live preview to saved).
     pub cancelled: bool,
     pub dismiss_warning: bool,
+    pub clear_thumbnail_cache: bool,
 }
 
 /// UI state owned by the Settings window, keeping draft edits separate until Apply / Done.
@@ -145,6 +154,7 @@ impl SettingsWindowState {
             || self.draft.shortcuts != saved.shortcuts
             || self.draft.autosave_interval_secs != saved.autosave_interval_secs
             || self.draft.autosave_versions_to_keep != saved.autosave_versions_to_keep
+            || self.draft.thumbnail_cache_mb != saved.thumbnail_cache_mb
     }
 
     /// Returns whether the draft matches factory appearance defaults.
@@ -196,6 +206,12 @@ impl SettingsWindowState {
             map.insert(
                 "autosave_versions_to_keep".into(),
                 serde_json::json!(self.draft.autosave_versions_to_keep),
+            );
+        }
+        if self.draft.thumbnail_cache_mb != saved.thumbnail_cache_mb {
+            map.insert(
+                "thumbnail_cache_mb".into(),
+                serde_json::json!(self.draft.thumbnail_cache_mb),
             );
         }
         if map.is_empty() {
@@ -374,6 +390,9 @@ pub fn draw_settings_window(
                         }
                         SettingsCategory::Project => {
                             draw_project_pane(ui, state, tokens);
+                        }
+                        SettingsCategory::Media => {
+                            draw_media_settings_pane(ui, state, tokens, &mut actions);
                         }
                         SettingsCategory::Shortcuts => {
                             draw_shortcuts_pane(ui, state, commands, tokens);
@@ -1522,6 +1541,161 @@ fn draw_scale_row(
     ui.add_space(SPACE_1_5);
 }
 
+fn draw_media_settings_pane(
+    ui: &mut egui::Ui,
+    state: &mut SettingsWindowState,
+    tokens: &ThemeTokens,
+    actions: &mut SettingsActions,
+) {
+    let show_cache = setting_matches_query(
+        &state.search,
+        "Thumbnail cache size",
+        "Maximum disk space used for cached media thumbnails.",
+        "thumbnail cache disk size megabytes mb gb media clear",
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("kiri_settings_media_scroll")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 6,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if !show_cache {
+                        draw_empty_search(ui, &mut state.search, tokens);
+                        return;
+                    }
+
+                    ui.add_space(SPACE_2);
+                    ui.horizontal(|ui| {
+                        draw_row_label(
+                            ui,
+                            "Thumbnail cache size",
+                            "Max disk space for cached thumbnails.",
+                            tokens,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if state.draft.thumbnail_cache_mb >= 1024
+                                && state.draft.thumbnail_cache_mb % 1024 == 0
+                            {
+                                format!("{} GB", state.draft.thumbnail_cache_mb / 1024)
+                            } else {
+                                format!("{} MB", state.draft.thumbnail_cache_mb)
+                            };
+                            let (val_r, _) =
+                                ui.allocate_exact_size(Vec2::new(62.0, 20.0), egui::Sense::hover());
+                            let galley = ui.painter().layout_no_wrap(
+                                label,
+                                egui::FontId::monospace(FONT_SIZE_MONOSPACE),
+                                tokens.text_primary,
+                            );
+                            ui.painter().galley_with_override_text_color(
+                                egui::pos2(
+                                    val_r.right() - galley.size().x,
+                                    val_r.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                tokens.text_primary,
+                            );
+                            ui.spacing_mut().slider_width = 148.0;
+                            let mut val = state.draft.thumbnail_cache_mb;
+                            let slider = ui.add(
+                                egui::Slider::new(
+                                    &mut val,
+                                    MIN_THUMBNAIL_CACHE_MB..=MAX_THUMBNAIL_CACHE_MB,
+                                )
+                                .logarithmic(true)
+                                .show_value(false),
+                            );
+                            if slider.changed() {
+                                state.draft.thumbnail_cache_mb = val;
+                            }
+                        });
+                    });
+                    ui.add_space(SPACE_1);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            Frame::new()
+                                .fill(tokens.keycap_bg)
+                                .stroke(Stroke::new(1.0, tokens.border))
+                                .corner_radius(CornerRadius::same(RADIUS_MEDIUM))
+                                .inner_margin(Margin::same(2))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let presets: [(u32, &str); 5] = [
+                                        (1024, "1 GB"),
+                                        (512, "512 MB"),
+                                        (256, "256 MB"),
+                                        (128, "128 MB"),
+                                        (64, "64 MB"),
+                                    ];
+                                    for (mb, label) in presets {
+                                        let selected = state.draft.thumbnail_cache_mb == mb;
+                                        let btn = egui::Button::new(
+                                            RichText::new(label).size(FONT_SIZE_SMALL).color(
+                                                if selected {
+                                                    tokens.text_primary
+                                                } else {
+                                                    tokens.text_secondary
+                                                },
+                                            ),
+                                        )
+                                        .fill(if selected {
+                                            tokens.control_bg
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if selected {
+                                            Stroke::new(1.0, tokens.border_strong)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(CornerRadius::same(RADIUS_SMALL));
+                                        if ui.add(btn).clicked() && !selected {
+                                            state.draft.thumbnail_cache_mb = mb;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(SPACE_2);
+                    draw_row_divider(ui, tokens);
+                    ui.add_space(SPACE_2);
+                    ui.horizontal(|ui| {
+                        draw_row_label(
+                            ui,
+                            "Clear thumbnail cache",
+                            "Remove stored preview thumbnails. They regenerate on demand.",
+                            tokens,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Clear Cache")
+                                    .size(FONT_SIZE_SMALL)
+                                    .color(tokens.text_primary),
+                            )
+                            .fill(tokens.control_bg)
+                            .stroke(Stroke::new(1.0, tokens.border_strong))
+                            .corner_radius(CornerRadius::same(RADIUS_SMALL))
+                            .min_size(Vec2::new(96.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                actions.clear_thumbnail_cache = true;
+                            }
+                        });
+                    });
+                    let _ = DEFAULT_THUMBNAIL_CACHE_MB;
+                    ui.add_space(SPACE_2);
+                });
+        });
+}
+
 fn draw_project_pane(ui: &mut egui::Ui, state: &mut SettingsWindowState, tokens: &ThemeTokens) {
     let show_interval = setting_matches_query(
         &state.search,
@@ -1684,6 +1858,7 @@ fn draw_footer_bar(
             state.draft.autosave_interval_secs != DEFAULT_AUTOSAVE_INTERVAL_SECS
                 || state.draft.autosave_versions_to_keep != DEFAULT_AUTOSAVE_VERSIONS
         }
+        SettingsCategory::Media => state.draft.thumbnail_cache_mb != DEFAULT_THUMBNAIL_CACHE_MB,
         SettingsCategory::Shortcuts => !state.draft.shortcuts.is_empty(),
     };
 
@@ -1723,6 +1898,9 @@ fn draw_footer_bar(
                 SettingsCategory::Project => {
                     "Preview default autosave settings (click Apply or Done to save)"
                 }
+                SettingsCategory::Media => {
+                    "Preview default media cache size (click Apply or Done to save)"
+                }
                 SettingsCategory::Shortcuts => {
                     "Preview default shortcuts (click Apply or Done to save)"
                 }
@@ -1750,6 +1928,9 @@ fn draw_footer_bar(
                     SettingsCategory::Project => {
                         state.draft.autosave_interval_secs = DEFAULT_AUTOSAVE_INTERVAL_SECS;
                         state.draft.autosave_versions_to_keep = DEFAULT_AUTOSAVE_VERSIONS;
+                    }
+                    SettingsCategory::Media => {
+                        state.draft.thumbnail_cache_mb = DEFAULT_THUMBNAIL_CACHE_MB;
                     }
                     SettingsCategory::Shortcuts => {
                         state.draft.shortcuts.clear();

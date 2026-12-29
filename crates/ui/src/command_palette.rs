@@ -110,17 +110,45 @@ pub fn build_palette_items(
         .filter(|cmd| {
             !matches!(
                 cmd.id.as_str(),
-                "settings.set" | "layout.set" | "shortcuts.set" | "history.jump"
+                "settings.set"
+                    | "layout.set"
+                    | "shortcuts.set"
+                    | "history.jump"
+                    | "media.commit_import"
             )
         })
         .map(|cmd| {
             let enabled = match cmd.id.as_str() {
                 "project.undo" => has_project && can_undo,
                 "project.redo" => has_project && can_redo,
-                "project.info" | "project.rename" | "project.save" | "project.save_as"
-                | "project.close" | "sequence.add" | "track.add" | "clip.add" | "clip.remove"
-                | "autosave.run" | "autosave.list" | "frame.render" | "ui.save_project"
-                | "ui.save_as" => has_project,
+                "project.info"
+                | "project.rename"
+                | "project.save"
+                | "project.save_as"
+                | "project.close"
+                | "sequence.add"
+                | "track.add"
+                | "clip.add"
+                | "clip.remove"
+                | "autosave.run"
+                | "autosave.list"
+                | "frame.render"
+                | "ui.save_project"
+                | "ui.save_as"
+                | "ui.import_media"
+                | "ui.import_folder"
+                | "media.import"
+                | "media.list"
+                | "media.info"
+                | "media.remove"
+                | "media.move"
+                | "media.set_label"
+                | "media.check_offline"
+                | "media.relink"
+                | "bin.create"
+                | "bin.rename"
+                | "bin.remove"
+                | "bin.set_label" => has_project,
                 _ => true,
             };
             let shortcut = keymap.get(&cmd.id).map(|b| format_binding(ctx, b));

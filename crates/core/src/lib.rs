@@ -6,6 +6,7 @@
 pub mod command;
 pub mod error;
 pub mod id;
+pub mod media;
 pub mod project;
 pub mod settings;
 pub mod shortcut;
@@ -16,7 +17,12 @@ pub use command::{
     CommandScope, ErrorCode, HistoryEntry, HistorySnapshot, UndoStack,
 };
 pub use error::CoreError;
-pub use id::{ClipId, MAX_ID_LEN, ProjectId, SequenceId, TrackId};
+pub use id::{BinId, ClipId, MAX_ID_LEN, MediaId, ProjectId, SequenceId, TrackId};
+pub use media::{
+    DEFAULT_STILL_DURATION_SECS, MAX_BINS_PER_PROJECT, MAX_MEDIA_ITEMS_PER_PROJECT,
+    MAX_MEDIA_NAME_LEN, MAX_MEDIA_PATH_LEN, MediaBin, MediaItem, MediaKind, MediaLabel,
+    MediaMetadata, MediaSortField, MediaViewMode, SortOrder,
+};
 pub use project::{
     Clip, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_CLIPS_PER_TRACK, MAX_DIMENSION, MAX_PROJECT_NAME_LEN,
     MAX_SEQUENCES_PER_PROJECT, MAX_SOURCE_ID_LEN, MAX_TRACKS_PER_SEQUENCE,
@@ -25,11 +31,12 @@ pub use project::{
 };
 pub use settings::{
     AccentColor, DEFAULT_ACCENT_HEX, DEFAULT_AUTOSAVE_INTERVAL_SECS, DEFAULT_AUTOSAVE_VERSIONS,
-    DEFAULT_UI_SCALE, EditorTheme, LayoutAxis, LayoutNode, MAX_AUTOSAVE_INTERVAL_SECS,
-    MAX_AUTOSAVE_VERSIONS, MAX_LAYOUT_CHILDREN, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES,
-    MAX_RECENT_PROJECTS, MAX_UI_SCALE, MIN_AUTOSAVE_INTERVAL_SECS, MIN_AUTOSAVE_VERSIONS,
-    MIN_UI_SCALE, PanelId, SETTINGS_SCHEMA_VERSION, Settings, ThemeMode,
-    validate_autosave_interval, validate_autosave_versions, validate_ui_scale,
+    DEFAULT_THUMBNAIL_CACHE_MB, DEFAULT_UI_SCALE, EditorTheme, LayoutAxis, LayoutNode,
+    MAX_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_VERSIONS, MAX_LAYOUT_CHILDREN, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_RECENT_PROJECTS, MAX_THUMBNAIL_CACHE_MB, MAX_UI_SCALE,
+    MIN_AUTOSAVE_INTERVAL_SECS, MIN_AUTOSAVE_VERSIONS, MIN_THUMBNAIL_CACHE_MB, MIN_UI_SCALE,
+    PanelId, SETTINGS_SCHEMA_VERSION, Settings, ThemeMode, validate_autosave_interval,
+    validate_autosave_versions, validate_thumbnail_cache_mb, validate_ui_scale,
 };
 pub use shortcut::{
     KeyBinding, MAX_COMMAND_ID_LEN, MAX_SHORTCUT_OVERRIDES, MAX_SHORTCUT_STRING_LEN,

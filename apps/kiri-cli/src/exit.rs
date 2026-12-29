@@ -20,7 +20,9 @@ pub const fn exit_code_for(code: ErrorCode) -> i32 {
         ErrorCode::InvalidParams | ErrorCode::ValidationError => EXIT_INVALID_INPUT,
         ErrorCode::UnknownCommand => EXIT_UNKNOWN_COMMAND,
         ErrorCode::ProjectNotFound | ErrorCode::IoError => EXIT_IO_OR_NOT_FOUND,
-        ErrorCode::RenderError | ErrorCode::InternalError => EXIT_RUNTIME_ERROR,
+        ErrorCode::RenderError | ErrorCode::MediaError | ErrorCode::InternalError => {
+            EXIT_RUNTIME_ERROR
+        }
     }
 }
 
@@ -45,6 +47,7 @@ mod tests {
         );
         assert_eq!(exit_code_for(ErrorCode::IoError), EXIT_IO_OR_NOT_FOUND);
         assert_eq!(exit_code_for(ErrorCode::RenderError), EXIT_RUNTIME_ERROR);
+        assert_eq!(exit_code_for(ErrorCode::MediaError), EXIT_RUNTIME_ERROR);
         assert_eq!(exit_code_for(ErrorCode::InternalError), EXIT_RUNTIME_ERROR);
     }
 }

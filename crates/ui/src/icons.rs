@@ -45,6 +45,24 @@ pub enum Icon {
     Save,
     /// Restore / close project glyph.
     Restore,
+    /// List view three-bar glyph.
+    ListView,
+    /// Grid view 2×2 tile glyph.
+    GridView,
+    /// Sort arrow glyph.
+    Sort,
+    /// Audio waveform glyph.
+    Audio,
+    /// Still image glyph.
+    ImageFile,
+    /// Stacked image sequence glyph.
+    Sequence,
+    /// Offline / missing file slash-circle glyph.
+    Offline,
+    /// Trash remove glyph.
+    Trash,
+    /// New bin (folder with plus) glyph.
+    BinAdd,
 }
 
 /// Draws `icon` inside `rect` using crisp geometric strokes in `color`.
@@ -216,6 +234,83 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.20, 0.22), p(0.20, 0.44)], stroke);
             painter.line_segment([p(0.20, 0.44), p(0.42, 0.44)], stroke);
         }
+        Icon::ListView => {
+            for ny in [0.28, 0.50, 0.72] {
+                painter.circle_filled(p(0.18, ny), min_dim * 0.06, color);
+                painter.line_segment([p(0.32, ny), p(0.86, ny)], stroke);
+            }
+        }
+        Icon::GridView => {
+            for (x0, y0) in [(0.16, 0.16), (0.56, 0.16), (0.16, 0.56), (0.56, 0.56)] {
+                let tile = Rect::from_min_max(p(x0, y0), p(x0 + 0.28, y0 + 0.28));
+                painter.rect_stroke(tile, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+        }
+        Icon::Sort => {
+            painter.line_segment([p(0.30, 0.20), p(0.30, 0.80)], stroke);
+            painter.line_segment([p(0.18, 0.66), p(0.30, 0.80)], stroke);
+            painter.line_segment([p(0.42, 0.66), p(0.30, 0.80)], stroke);
+            painter.line_segment([p(0.56, 0.28), p(0.86, 0.28)], stroke);
+            painter.line_segment([p(0.56, 0.50), p(0.78, 0.50)], stroke);
+            painter.line_segment([p(0.56, 0.72), p(0.68, 0.72)], stroke);
+        }
+        Icon::Audio => {
+            for (nx, top, bot) in [
+                (0.18, 0.40, 0.60),
+                (0.34, 0.24, 0.76),
+                (0.50, 0.16, 0.84),
+                (0.66, 0.30, 0.70),
+                (0.82, 0.42, 0.58),
+            ] {
+                painter.line_segment([p(nx, top), p(nx, bot)], stroke);
+            }
+        }
+        Icon::ImageFile => {
+            let frame = Rect::from_min_max(p(0.12, 0.18), p(0.88, 0.82));
+            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.circle_filled(p(0.34, 0.38), min_dim * 0.07, color);
+            painter.line_segment([p(0.20, 0.74), p(0.46, 0.50)], stroke);
+            painter.line_segment([p(0.46, 0.50), p(0.62, 0.66)], stroke);
+            painter.line_segment([p(0.62, 0.66), p(0.74, 0.54)], stroke);
+            painter.line_segment([p(0.74, 0.54), p(0.84, 0.74)], stroke);
+        }
+        Icon::Sequence => {
+            let back = Rect::from_min_max(p(0.28, 0.14), p(0.88, 0.62));
+            let mid = Rect::from_min_max(p(0.20, 0.24), p(0.80, 0.72));
+            let front = Rect::from_min_max(p(0.12, 0.34), p(0.72, 0.82));
+            painter.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.rect_stroke(mid, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        Icon::Offline => {
+            let r = min_dim * 0.36;
+            painter.circle_stroke(rect.center(), r, stroke);
+            painter.line_segment([p(0.26, 0.74), p(0.74, 0.26)], stroke);
+        }
+        Icon::Trash => {
+            painter.line_segment([p(0.18, 0.28), p(0.82, 0.28)], stroke);
+            painter.line_segment([p(0.38, 0.18), p(0.62, 0.18)], stroke);
+            let body = Rect::from_min_max(p(0.24, 0.28), p(0.76, 0.84));
+            painter.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.line_segment([p(0.42, 0.42), p(0.42, 0.72)], stroke);
+            painter.line_segment([p(0.58, 0.42), p(0.58, 0.72)], stroke);
+        }
+        Icon::BinAdd => {
+            let tab = [
+                p(0.10, 0.28),
+                p(0.38, 0.28),
+                p(0.46, 0.38),
+                p(0.88, 0.38),
+                p(0.88, 0.80),
+                p(0.10, 0.80),
+                p(0.10, 0.28),
+            ];
+            for pair in tab.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+            painter.line_segment([p(0.50, 0.48), p(0.50, 0.70)], stroke);
+            painter.line_segment([p(0.39, 0.59), p(0.61, 0.59)], stroke);
+        }
     }
 }
 
@@ -257,6 +352,15 @@ mod tests {
             Icon::Folder,
             Icon::Save,
             Icon::Restore,
+            Icon::ListView,
+            Icon::GridView,
+            Icon::Sort,
+            Icon::Audio,
+            Icon::ImageFile,
+            Icon::Sequence,
+            Icon::Offline,
+            Icon::Trash,
+            Icon::BinAdd,
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in all {

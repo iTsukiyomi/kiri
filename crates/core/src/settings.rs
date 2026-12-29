@@ -52,6 +52,15 @@ pub const MAX_AUTOSAVE_VERSIONS: u32 = 50;
 /// Maximum recent project paths remembered in settings.
 pub const MAX_RECENT_PROJECTS: usize = 10;
 
+/// Default disk cache limit for generated media thumbnails in MiB.
+pub const DEFAULT_THUMBNAIL_CACHE_MB: u32 = 256;
+
+/// Minimum allowed thumbnail cache limit in MiB.
+pub const MIN_THUMBNAIL_CACHE_MB: u32 = 16;
+
+/// Maximum allowed thumbnail cache limit in MiB (4 GiB).
+pub const MAX_THUMBNAIL_CACHE_MB: u32 = 4096;
+
 /// Theme polarity preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -593,6 +602,9 @@ pub struct Settings {
     /// Most-recently-opened project file paths (newest first, capped at `MAX_RECENT_PROJECTS`).
     #[serde(default)]
     pub recent_projects: Vec<String>,
+    /// Maximum disk space allocated to cached media thumbnails in MiB (`16..=4096`).
+    #[serde(default = "default_thumbnail_cache_mb")]
+    pub thumbnail_cache_mb: u32,
 }
 
 const fn default_autosave_interval() -> u32 {
@@ -601,6 +613,23 @@ const fn default_autosave_interval() -> u32 {
 
 const fn default_autosave_versions() -> u32 {
     DEFAULT_AUTOSAVE_VERSIONS
+}
+
+const fn default_thumbnail_cache_mb() -> u32 {
+    DEFAULT_THUMBNAIL_CACHE_MB
+}
+
+/// Validates thumbnail cache limit in MiB (`16..=4096`).
+///
+/// # Errors
+/// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+pub fn validate_thumbnail_cache_mb(mb: u32) -> Result<u32, CoreError> {
+    if !(MIN_THUMBNAIL_CACHE_MB..=MAX_THUMBNAIL_CACHE_MB).contains(&mb) {
+        return Err(CoreError::InvalidSettings(format!(
+            "thumbnail_cache_mb {mb} must be in {MIN_THUMBNAIL_CACHE_MB}..={MAX_THUMBNAIL_CACHE_MB}"
+        )));
+    }
+    Ok(mb)
 }
 
 /// Validates an autosave interval in seconds (`0` = off, or `10..=3600`).
@@ -642,6 +671,7 @@ impl Default for Settings {
             autosave_interval_secs: DEFAULT_AUTOSAVE_INTERVAL_SECS,
             autosave_versions_to_keep: DEFAULT_AUTOSAVE_VERSIONS,
             recent_projects: Vec::new(),
+            thumbnail_cache_mb: DEFAULT_THUMBNAIL_CACHE_MB,
         }
     }
 }
@@ -663,6 +693,7 @@ impl Settings {
         validate_shortcut_overrides(&self.shortcuts)?;
         validate_autosave_interval(self.autosave_interval_secs)?;
         validate_autosave_versions(self.autosave_versions_to_keep)?;
+        validate_thumbnail_cache_mb(self.thumbnail_cache_mb)?;
         if self.recent_projects.len() > MAX_RECENT_PROJECTS {
             return Err(CoreError::InvalidSettings(format!(
                 "recent_projects exceeds max of {MAX_RECENT_PROJECTS}"
@@ -773,6 +804,17 @@ impl Settings {
         let mut next = self.clone();
         next.recent_projects.clear();
         next
+    }
+
+    /// Returns a copy with a validated thumbnail cache cap in MiB.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+    pub fn with_thumbnail_cache_mb(&self, mb: u32) -> Result<Self, CoreError> {
+        let validated = validate_thumbnail_cache_mb(mb)?;
+        let mut next = self.clone();
+        next.thumbnail_cache_mb = validated;
+        Ok(next)
     }
 }
 

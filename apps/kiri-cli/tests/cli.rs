@@ -410,3 +410,82 @@ fn autosave_recovery_and_sequence_clip_work_via_cli() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn media_probe_import_bins_and_thumbnail_cache_work_via_cli() {
+    let ffmpeg = kiri_engine::resolve_media_tool("ffmpeg");
+    if Command::new(&ffmpeg).arg("-version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("media_cli");
+    let settings_path = dir.join("settings.json");
+    let project_path = dir.join("lib.kiri");
+    let still_path = dir.join("still.png");
+    let broken_path = dir.join("corrupt.mp4");
+    fs::write(&broken_path, b"broken bytes").unwrap();
+
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#5a92e8:s=64x36:d=1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&still_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let batch_steps = serde_json::json!([
+        { "command": "project.new", "params": { "name": "CLI Library" } },
+        { "command": "bin.create", "params": { "name": "Stills" } },
+        { "command": "settings.set", "params": { "thumbnail_cache_mb": 64 } },
+        {
+            "command": "media.import",
+            "params": {
+                "paths": [still_path.to_str().unwrap(), broken_path.to_str().unwrap()]
+            }
+        }
+    ]);
+    let batch_file = dir.join("batch.json");
+    fs::write(&batch_file, serde_json::to_vec(&batch_steps).unwrap()).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "batch",
+            batch_file.to_str().unwrap(),
+            "--settings",
+            settings_path.to_str().unwrap(),
+            "--save",
+            project_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["results"][3]["data"]["total_imported"], 1);
+    assert_eq!(json["results"][3]["data"]["total_failed"], 1);
+
+    let list_out = Command::new(cli_bin())
+        .args([
+            "run",
+            "media.list",
+            "--project",
+            project_path.to_str().unwrap(),
+            "--settings",
+            settings_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["data"]["total_count"], 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

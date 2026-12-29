@@ -5,10 +5,14 @@ use egui_tiles::{
     Behavior, Container, EditAction, Linear, LinearDir, SimplificationOptions, TabState, Tabs,
     Tile, TileId, Tiles, Tree, UiResponse,
 };
-use kiri_engine::{HistorySnapshot, LayoutAxis, LayoutNode, PanelId};
+use kiri_engine::{
+    FrameRate, HistorySnapshot, LayoutAxis, LayoutNode, MediaBin, MediaId, MediaItem, PanelId,
+};
 
 use crate::history_panel::{HistoryPanelAction, draw_history_panel};
 use crate::icons::{Icon, paint_icon};
+use crate::inspector_panel::draw_media_inspector;
+use crate::media_panel::{MediaPanelAction, MediaPanelState, draw_media_panel};
 use crate::theme::{
     FONT_SIZE_BODY, FONT_SIZE_SMALL, RADIUS_MEDIUM, SPACE_0_5, SPACE_2, TAB_BAR_HEIGHT,
     ThemeTokens, WORKSPACE_GUTTER,
@@ -168,7 +172,13 @@ fn extract_node(tiles: &Tiles<PanelId>, tile_id: TileId) -> Option<LayoutNode> {
 pub struct KiriTileBehavior<'a> {
     pub tokens: &'a ThemeTokens,
     pub history: &'a HistorySnapshot,
+    pub media_items: &'a [MediaItem],
+    pub media_bins: &'a [MediaBin],
+    pub project_rate: FrameRate,
+    pub media_state: Option<&'a mut MediaPanelState>,
     pub history_action: HistoryPanelAction,
+    pub media_action: MediaPanelAction,
+    pub thumb_requests: Vec<MediaId>,
     pub layout_edited: bool,
 }
 
@@ -179,7 +189,13 @@ impl<'a> KiriTileBehavior<'a> {
         Self {
             tokens,
             history,
+            media_items: &[],
+            media_bins: &[],
+            project_rate: FrameRate::FPS_30,
+            media_state: None,
             history_action: HistoryPanelAction::None,
+            media_action: MediaPanelAction::None,
+            thumb_requests: Vec::new(),
             layout_edited: false,
         }
     }
@@ -347,22 +363,57 @@ impl Behavior<PanelId> for KiriTileBehavior<'_> {
         let full_rect = self.paint_island_body(ui);
         match pane {
             PanelId::Media => {
-                self.draw_centered_empty_state(
-                    ui,
-                    full_rect,
-                    Icon::Media,
-                    "No media in this project",
-                    "Imported video, audio, and images will appear here.",
-                );
+                if let Some(media_state) = self.media_state.as_deref_mut() {
+                    let (action, requests) = draw_media_panel(
+                        ui,
+                        full_rect,
+                        media_state,
+                        self.media_items,
+                        self.media_bins,
+                        self.project_rate,
+                        self.tokens,
+                    );
+                    if !matches!(action, MediaPanelAction::None) {
+                        self.media_action = action;
+                    }
+                    self.thumb_requests.extend(requests);
+                } else {
+                    self.draw_centered_empty_state(
+                        ui,
+                        full_rect,
+                        Icon::Media,
+                        "No media in this project",
+                        "Imported video, audio, and images will appear here.",
+                    );
+                }
             }
             PanelId::Inspector => {
-                self.draw_centered_empty_state(
-                    ui,
-                    full_rect,
-                    Icon::Inspector,
-                    "Nothing selected",
-                    "Select a clip or item to view its properties here.",
-                );
+                let selected_item = self
+                    .media_state
+                    .as_deref()
+                    .and_then(|s| s.selected_media_id.as_ref())
+                    .and_then(|id| self.media_items.iter().find(|m| &m.id == id));
+                if let Some(item) = selected_item {
+                    let action = draw_media_inspector(
+                        ui,
+                        full_rect,
+                        item,
+                        self.media_bins,
+                        self.project_rate,
+                        self.tokens,
+                    );
+                    if !matches!(action, MediaPanelAction::None) {
+                        self.media_action = action;
+                    }
+                } else {
+                    self.draw_centered_empty_state(
+                        ui,
+                        full_rect,
+                        Icon::Inspector,
+                        "Nothing selected",
+                        "Select a clip or item to view its properties here.",
+                    );
+                }
             }
             PanelId::History => {
                 let action = draw_history_panel(ui, full_rect, self.history, self.tokens);

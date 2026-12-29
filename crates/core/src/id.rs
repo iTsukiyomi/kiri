@@ -81,6 +81,8 @@ define_id!(ProjectId, "Stable identifier for a Kiri project.");
 define_id!(SequenceId, "Stable identifier for a Kiri sequence.");
 define_id!(TrackId, "Stable identifier for a Kiri track.");
 define_id!(ClipId, "Stable identifier for a Kiri timeline clip.");
+define_id!(MediaId, "Stable identifier for a Kiri media item.");
+define_id!(BinId, "Stable identifier for a Kiri media bin.");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

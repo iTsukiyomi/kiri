@@ -540,7 +540,7 @@ fn engine_exec_ok(engine: &mut Engine, id: &str, params: &serde_json::Value) -> 
 fn sequence_track_clip_commands_and_undo_work_headlessly() {
     let mut engine = Engine::new();
     let created = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Multi" }));
-    assert_eq!(created["schema_version"], 2);
+    assert_eq!(created["schema_version"], kiri_core::PROJECT_SCHEMA_VERSION);
     assert_eq!(created["sequence_count"], 1);
     assert_eq!(created["track_count"], 2);
 
@@ -625,7 +625,7 @@ fn v1_project_migrates_to_v2_and_recent_list_persists() {
         "project.open",
         &json!({ "path": legacy_path.to_str().unwrap() }),
     );
-    assert_eq!(opened["schema_version"], 2);
+    assert_eq!(opened["schema_version"], kiri_core::PROJECT_SCHEMA_VERSION);
     assert_eq!(opened["sequence_count"], 1);
     assert_eq!(opened["revision"], 4);
 
@@ -720,6 +720,208 @@ fn rolling_autosave_prunes_old_versions_and_journal_recovers_after_crash() {
     assert!(!journal_path.exists());
     let after_save = engine_exec_ok(&mut restarted, "recovery.list", &json!({}));
     assert!(after_save["candidates"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn media_import_bins_labels_search_sort_thumbnails_and_offline_relink() {
+    use std::process::Command;
+
+    let ffmpeg = kiri_engine::resolve_media_tool("ffmpeg");
+    assert!(
+        Command::new(&ffmpeg).arg("-version").output().is_ok(),
+        "ffmpeg not found at {:?}",
+        ffmpeg
+    );
+
+    let dir = temp_dir("media_step05");
+    let media_dir = dir.join("fixtures");
+    fs::create_dir_all(&media_dir).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    let video_path = media_dir.join("alpha.mp4");
+    let audio_path = media_dir.join("tone.wav");
+    let still_path = media_dir.join("hero.png");
+    let broken_path = media_dir.join("broken.mp4");
+    fs::write(&broken_path, b"not a valid mp4 container").unwrap();
+
+    // Generate tiny real video (1s, 64x36, 15fps), audio (1s sine), still, and 3-frame sequence with gap.
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x36:rate=15",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+        ])
+        .arg(&audio_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=teal:s=64x36:d=1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&still_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    for idx in [1_u32, 2, 4] {
+        let frame_path = media_dir.join(format!("seq_{idx:04}.png"));
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#e0a648:s=64x36:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&frame_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let mut engine = Engine::with_settings_path(settings_path);
+    let _ = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Media Test" }));
+
+    // Import folder + broken file directly: valid items succeed, broken reports error.
+    let imported = engine_exec_ok(
+        &mut engine,
+        "media.import",
+        &json!({
+            "paths": [media_dir.to_str().unwrap()],
+            "recursive": true,
+            "detect_sequences": true
+        }),
+    );
+    assert_eq!(imported["total_imported"], 4);
+    assert_eq!(imported["total_failed"], 1);
+    assert!(
+        imported["errors"].as_array().unwrap()[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("broken.mp4")
+    );
+
+    // Verify list, search, sort, image sequence metadata.
+    let listed = engine_exec_ok(
+        &mut engine,
+        "media.list",
+        &json!({ "sort_by": "name", "sort_order": "asc" }),
+    );
+    assert_eq!(listed["total_count"], 4);
+    let items = listed["items"].as_array().unwrap();
+    let seq_item = items
+        .iter()
+        .find(|it| it["kind"] == "image_sequence")
+        .unwrap();
+    assert_eq!(seq_item["metadata"]["sequence_frame_count"], 3);
+    assert_eq!(seq_item["metadata"]["sequence_missing_frames"], 1);
+    let video_item = items.iter().find(|it| it["kind"] == "video").unwrap();
+    let video_id = video_item["id"].as_str().unwrap().to_owned();
+
+    // Bins + move + labels + search.
+    let bin = engine_exec_ok(&mut engine, "bin.create", &json!({ "name": "B-Roll" }));
+    let bin_id = bin["bin_id"].as_str().unwrap().to_owned();
+    let _ = engine_exec_ok(
+        &mut engine,
+        "media.move",
+        &json!({ "media_ids": [&video_id], "bin_id": &bin_id }),
+    );
+    let _ = engine_exec_ok(
+        &mut engine,
+        "media.set_label",
+        &json!({ "media_ids": [&video_id], "label": "cobalt" }),
+    );
+    let in_bin = engine_exec_ok(
+        &mut engine,
+        "media.list",
+        &json!({ "bin_id": &bin_id, "label": "cobalt", "search": "alpha" }),
+    );
+    assert_eq!(in_bin["total_count"], 1);
+
+    // Thumbnails + cache stats + cache clear + thumbnail_cache_mb setting.
+    let _ = engine_exec_ok(
+        &mut engine,
+        "settings.set",
+        &json!({ "thumbnail_cache_mb": 128 }),
+    );
+    let thumb = engine_exec_ok(
+        &mut engine,
+        "media.thumbnail",
+        &json!({ "media_id": &video_id, "max_width": 96, "max_height": 54 }),
+    );
+    assert_eq!(thumb["cached"], false);
+    assert!(thumb["width"].as_u64().unwrap() > 0);
+    let thumb_cached = engine_exec_ok(
+        &mut engine,
+        "media.thumbnail",
+        &json!({ "media_id": &video_id, "max_width": 96, "max_height": 54 }),
+    );
+    assert_eq!(thumb_cached["cached"], true);
+    let stats = engine_exec_ok(&mut engine, "media.cache_stats", &json!({}));
+    assert_eq!(stats["entry_count"], 1);
+    assert_eq!(stats["max_bytes"], 128_u64 * 1024 * 1024);
+    let cleared = engine_exec_ok(&mut engine, "media.cache_clear", &json!({}));
+    assert_eq!(cleared["entry_count"], 0);
+
+    // Offline detection + relink.
+    let moved_video = dir.join("relocated_alpha.mp4");
+    fs::rename(&video_path, &moved_video).unwrap();
+    let check = engine_exec_ok(&mut engine, "media.check_offline", &json!({}));
+    let offline_ids = check["offline_ids"].as_array().unwrap();
+    assert_eq!(offline_ids.len(), 1);
+    assert_eq!(offline_ids[0], video_id);
+
+    let _ = engine_exec_ok(
+        &mut engine,
+        "media.relink",
+        &json!({ "media_id": &video_id, "path": moved_video.to_str().unwrap() }),
+    );
+    let info = engine_exec_ok(&mut engine, "media.info", &json!({ "media_id": &video_id }));
+    assert_eq!(info["offline"], false);
+
+    // Removing bin safely re-parents media back to root without losing it.
+    let _ = engine_exec_ok(&mut engine, "bin.remove", &json!({ "bin_id": &bin_id }));
+    let after_rm = engine_exec_ok(&mut engine, "media.info", &json!({ "media_id": &video_id }));
+    assert!(after_rm["bin_id"].is_null());
 
     let _ = fs::remove_dir_all(&dir);
 }

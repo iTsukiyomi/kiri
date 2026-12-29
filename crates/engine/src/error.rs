@@ -1,6 +1,7 @@
 //! Error types for `kiri-engine` mapped to stable [`ErrorCode`] values.
 
 use kiri_core::{CommandError, CoreError, ErrorCode};
+use kiri_media::MediaError;
 use kiri_render::RenderError;
 use thiserror::Error;
 
@@ -25,6 +26,9 @@ pub enum EngineError {
     #[error("render failed: {0}")]
     Render(#[from] RenderError),
 
+    #[error("media error: {0}")]
+    Media(#[from] MediaError),
+
     #[error("I/O error: {0}")]
     Io(String),
 
@@ -42,6 +46,7 @@ impl EngineError {
             Self::NoProjectOpen | Self::ProjectNotFound(_) => ErrorCode::ProjectNotFound,
             Self::Validation(_) => ErrorCode::ValidationError,
             Self::Render(_) => ErrorCode::RenderError,
+            Self::Media(_) => ErrorCode::MediaError,
             Self::Io(_) => ErrorCode::IoError,
             Self::Internal(_) => ErrorCode::InternalError,
         }

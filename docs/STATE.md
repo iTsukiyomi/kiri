@@ -5,6 +5,33 @@
 - **Step 02: done** — Settings window and dockable layout (`K02.1`-`K02.4`). Approved by user.
 - **Step 03: done** — Commands, unlimited undo/redo, history panel, command palette, and shortcuts (`K03.1`-`K03.6`). Approved by user.
 - **Step 04: done** — Project model and safety (`K04.1`-`K04.7`). Approved by user.
+- **Step 05: done** — Media import and library (`K05.1`-`K05.6`). Approved by user.
+
+## Built in Step 05
+- **Core (`kiri-core`):**
+  - `crates/core/src/id.rs`: added `MediaId` and `BinId`.
+  - `crates/core/src/media.rs`: added `MediaKind` (`video`, `audio`, `image`, `image_sequence`), `MediaLabel` (`none` + 6 studio colours: `teal`, `cobalt`, `amber`, `rose`, `iris`, `sage`), `MediaSortField`, `SortOrder`, `MediaViewMode`, `MediaMetadata` (container, codecs, pixel format, dimensions, rational `frame_rate`/`r_frame_rate`/`avg_frame_rate`, `is_vfr` + `vfr_reason`, audio channels/sample rate, exact integer `Tick` duration, rotation, bitrate, sequence pattern/range/frame_count/missing_frames), `MediaItem`, `MediaBin`, and bounds (`MAX_MEDIA_ITEMS_PER_PROJECT = 50_000`, `MAX_BINS_PER_PROJECT = 1_000`).
+  - `crates/core/src/project.rs`: bumped `PROJECT_SCHEMA_VERSION = 3` (auto-migrating both **v1 -> v3** and **v2 -> v3**). Added `Project.bins`, `Project.media`, `media_count`/`bin_count` in `ProjectSummary`, cycle/orphan validation, and immutable helpers (`with_added_bin`, `with_renamed_bin`, `with_bin_label`, `with_removed_bin` safely re-parenting nested bins/media, `with_added_media_batch`, `with_removed_media`, `with_media_moved_to_bin`, `with_media_label`, `with_media_relinked`, `apply_offline_statuses`).
+  - `crates/core/src/settings.rs`: added `thumbnail_cache_mb` (default `256`, valid `16..=4096`) and `validate_thumbnail_cache_mb` / `with_thumbnail_cache_mb`.
+  - `crates/core/src/command.rs`: added `ErrorCode::MediaError`.
+  - `crates/core/src/shortcut.rs`: added `ui.import_media` (`Ctrl+I`).
+- **Media (`kiri-media` — zero `unsafe`, zero new external crates):**
+  - `crates/media/src/error.rs`: typed `MediaError` enum.
+  - `crates/media/src/discovery.rs`: recursive folder scanning (capped at `10_000` files, OS junk filtering) and numbered image-sequence detection (`prefix + digits + ext`, zero-padded/unpadded, gap counting for missing frames).
+  - `crates/media/src/probe.rs`: `MediaBackend` trait + `FfmpegCliBackend` invoking `ffprobe`/`ffmpeg` with timeouts (`15 s`), stdout/stderr byte caps, console-window suppression on Windows, and **`resolve_media_tool`** (tolerates stray quotes inside Windows `PATH` entries like `C:\Program Files\GitHub CLI"` that break Rust's `std::process::Command` lookup!). Includes exact integer rational comparison + packet PTS delta **VFR detection**, exact decimal-to-tick duration parsing, and aspect-preserving PPM `P6` thumbnail extraction.
+  - `crates/media/src/thumb_cache.rs`: two-tier bounded thumbnail cache (16 MiB RAM LRU + configurable disk LRU using compact validated `KTHM` RGBA8 binary files with atomic write + oldest-mtime eviction).
+  - `crates/media/src/jobs.rs`: cancellable bounded worker pool (`spawn_import_job`, up to 4 threads under `catch_unwind`) and background `ThumbnailWorker` queue.
+- **Engine (`kiri-engine`):**
+  - Added `kiri-media` dependency, `EngineError::Media` -> `ErrorCode::MediaError`, shared `Arc<Mutex<ThumbnailCache>>` under `<data_dir>/thumbnails`, automatic offline refresh on `project.open`, and `thumbnail_cache_mb` live cache cap resizing in `settings.set` / `settings.reset`.
+  - `crates/engine/src/media_ops.rs` + `commands.rs` + `registry.rs`: registered `media.import`, `media.commit_import`, `media.list`, `media.info`, `media.remove`, `media.move`, `media.set_label`, `media.check_offline`, `media.relink`, `media.probe`, `media.thumbnail`, `media.cache_stats`, `media.cache_clear`, `bin.create`, `bin.rename`, `bin.remove`, `bin.set_label`, `ui.import_media`, and `ui.import_folder`.
+- **CLI (`apps/kiri-cli`):**
+  - Mapped `ErrorCode::MediaError` to exit code `5`. All new media/bin/cache commands work headlessly with JSON params/results.
+  - Added `media_probe_import_bins_and_thumbnail_cache_work_via_cli` real FFmpeg end-to-end test.
+- **UI (`kiri-ui`):**
+  - `crates/ui/src/media_panel.rs`: compact toolbar (`+` Import, Folder, New Bin, `24 px` Search bar, Sort/filter menu, List/Grid toggle), active background import progress bar + Cancel, dismissible import error banner with per-file details, inline bin creation/rename/context menus, OS drag-and-drop overlay, **Grid** & **List** views with real lazy background thumbnails, studio label colour dots/stripes, `VFR` / `SEQ` / `OFFLINE` badges, `5f` badge for sub-1s image sequences, and full item context menu (`Show Properties`, `Relink…`, `Check Offline Status`, `Label`, `Move to Bin`, `Remove`).
+  - `crates/ui/src/inspector_panel.rs`: selection-aware Inspector showing probed metadata (clean container name, codecs, pixel format, resolution, frame rate + VFR reason banner, duration timecode, audio, file size, sequence range/missing frames), editable colour label swatches, bin dropdown, `Relink File…` button when offline, and unclipped truncated source path well.
+  - `crates/ui/src/settings_window.rs`: added incremental **`Media`** sidebar category with **`Thumbnail cache size`** (`64 MB | 128 MB | 256 MB | 512 MB | 1 GB` presets + logarithmic slider `16..=4096 MB` + `Clear Cache` action), wired into search, draft diff, and `Reset | Apply | Done`.
+  - `crates/ui/src/app.rs`, `dock.rs`, `command_palette.rs`, `icons.rs`: wired `ImportJobHandle`, `ThumbnailWorker`, multi-file/folder/relink `rfd` pickers off-thread, OS drag-and-drop handling, `File -> Import Media…` (`Ctrl+I`) and `File -> Import Folder…`, palette gating, and 9 new original geometric icons (`ListView`, `GridView`, `Sort`, `Audio`, `ImageFile`, `Sequence`, `Offline`, `Trash`, `BinAdd`).
 
 ## Built in Step 04
 - **Core (`kiri-core`):**
@@ -108,6 +135,14 @@
 - **Project rule update:** Updated `AGENTS.md` and `.agents/workflows/step.md` to require user approval before committing each step.
 
 ## Measured numbers (Windows 11 / MSVC, release build)
+- **Step 05:**
+  - `kiri.exe`: `17,984,000` bytes (~17.15 MB, `+1,419,264` bytes / `+1.35 MB` vs Step 04; zero new external crates)
+  - `kiri-cli.exe`: `3,398,656` bytes (~3.24 MB, `+979,456` bytes / `+0.93 MB` vs Step 04)
+  - `kiri.exe` settled idle RAM (`t=3s..6s`, Welcome screen): `172.1 MB` -> `172.1 MB` (target `< 250 MB`)
+  - `kiri.exe` settled idle CPU (`t=3s..6s`, 3s window): `0 s` delta
+  - 100 mixed real media files (`40` MP4, `30` WAV, `26` PNG, `4` broken MP4) imported via `kiri-cli batch`: `MIX100_OK=True`, `96` imported, `4` failed with exact `moov atom not found`, `12.81 s` total.
+  - `cargo test`: 99 passed, 0 failed (`kiri`: 1, `kiri-cli`: 3 unit + 9 integration incl. real FFmpeg media test, `kiri-core`: 31, `kiri-engine`: 20 incl. real FFmpeg import/bins/labels/thumbs/offline/relink test, `kiri-media`: 6, `kiri-render`: 2, `kiri-ui`: 27).
+  - Clean exit verified in all 3 release screenshot runs (`CloseMainWindow` + `WaitForExit(3000)` -> `True`).
 - **Step 04:**
   - `kiri.exe`: `16,564,736` bytes (~15.80 MB, `+676,352` bytes / `+0.65 MB` vs Step 03; includes `rfd 0.16.1` `+43 KB` native file picker delta)
   - `kiri-cli.exe`: `2,419,200` bytes (~2.31 MB, `+510,976` bytes / `+0.49 MB` vs Step 03; unchanged by `rfd`)
@@ -136,6 +171,9 @@
   - `cargo test`: 36 passed, 0 failed.
 
 ## Known issues & unverified items
+- **`rsmpeg` deferred behind `MediaBackend` trait:** This Windows environment has `ffmpeg`/`ffprobe` 9.1 CLI installed via WinGet, with no `clang`, `libclang`, `vcpkg`, or FFmpeg C dev headers/libs (`FFMPEG_DIR`). `crates/media` implements the real `MediaBackend` trait via `FfmpegCliBackend` (zero `unsafe`, zero new crates) so probing (including VFR), image sequences, and thumbnails work immediately; `rsmpeg` can replace this adapter in-process once an FFmpeg SDK + `libclang` environment is configured.
+- **Not verified interactively by hand in Step 05:** Live OS file drag-and-drop onto the window from Windows Explorer, interactive mouse click on `Relink File…` picker, live `VFR` badge rendering in UI from a freshly captured variable-frame-rate phone video (unit-tested in `crates/media/src/probe.rs`), and the 100-mixed-files background progress bar inside the GUI (verified headlessly via `kiri-cli` and visually with the 7-item showcase project).
+- **Verified visually via real DPI-aware screenshots (Step 05):** Populated Media **Grid view** with real FFmpeg thumbnails, `B-Roll` bin with cobalt dot, colour label stripes, `SEQ` + `5f` sequence badge, `OFFLINE` badge + red label, audio waveform glyph, crisp `24 px` Search bar; **List view** with selected row left accent bar, label dots, `OFF` & `SEQ` badges; **Inspector** showing `Online`, `160×90`, `24 fps`, `00:00:02:00`, `MP4`, `h264`, `yuv420p`, `9 KB`, label swatch picker, bin dropdown, unclipped truncated source path; **`Settings -> Media`** (Dark & Light) with `Thumbnail cache size` slider, presets, and `Clear Cache` aligned to spine; expanded **`File` menu** with `Import Media…` (`Ctrl+I`) and `Import Folder…`.
 - **Not verified on Linux:** Build, Wayland/X11 window open/close, `$XDG_CONFIG_HOME` config/autosave/journal loading, and system theme detection were not executed on Linux.
 - **Not verified visually / interactively in Step 04:** Multi-minute real-time autosave timer wait (verified directly via `autosave.run` + headless unit/CLI tests), `Save As…` native Explorer dialog screenshot (uses the same `rfd` worker helper verified with `Open Kiri Project`), `Settings -> Project` in Light polarity (Dark verified; Light `Application` sidebar verified with `Project` listed), and `CloseMainWindow` clean-exit check returning `False` in the synthetic multi-window automation runs (whereas the clean initial launch exited `True` with `INFO kiri: Kiri closed cleanly`).
 - **Verified visually via real DPI-aware screenshots (Step 04):** Empty Welcome (Dark), Welcome with crash-recovery banner + truncated long recent paths + `(missing)` label (Dark & Light), `New Project` dialog (Dark), native Windows Explorer `Open Kiri Project` picker (Dark, `RESPONDING=True`), recovered workspace with `Recovered Documentary ●` dirty indicator (Dark), expanded `File` menu with disabled project-only items on Welcome (Dark), `Settings -> Project` (`Autosave interval` segmented track + `Versions to keep` slider aligned to spine, Dark), and `Settings -> Application` showing 3-category sidebar (Light).

@@ -1,4 +1,27 @@
-//! Media decode, encode, probe, and cache boundary for Kiri.
+//! Media discovery, probing (including VFR detection), image sequences,
+//! thumbnail extraction, and size-limited thumbnail caching for Kiri.
 //!
-//! FFmpeg integration (via `rsmpeg`) is intentionally isolated to this crate
-//! and is introduced in a later step.
+//! All FFmpeg/FFprobe calls are isolated behind [`MediaBackend`] inside this crate.
+
+pub mod discovery;
+pub mod error;
+pub mod jobs;
+pub mod probe;
+pub mod thumb_cache;
+
+pub use discovery::{
+    DiscoveryResult, ImportErrorEntry, ImportTarget, MAX_DISCOVERED_FILES, MAX_SCAN_DEPTH,
+    SUPPORTED_AUDIO_EXTS, SUPPORTED_IMAGE_EXTS, SUPPORTED_VIDEO_EXTS, SequenceTarget,
+    classify_extension, discover_import_targets, normalized_extension,
+};
+pub use error::MediaError;
+pub use jobs::{
+    ImportJobEvent, ImportJobHandle, ProbedImportItem, ThumbnailEvent, ThumbnailJob,
+    ThumbnailWorker, probe_target, spawn_import_job,
+};
+pub use probe::{
+    FfmpegCliBackend, MAX_THUMB_DIMENSION, MediaBackend, ProbeOutcome, ThumbnailRequest,
+    detect_vfr_from_pts_deltas, parse_frame_rate, parse_ppm_p6, parse_seconds_to_tick,
+    rates_indicate_vfr, resolve_media_tool,
+};
+pub use thumb_cache::{CacheStats, ThumbnailCache, ThumbnailImage};

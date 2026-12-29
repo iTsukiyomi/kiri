@@ -21,6 +21,8 @@ pub enum ErrorCode {
     IoError,
     /// Headless rendering failed.
     RenderError,
+    /// Media probing, decoding, or thumbnail generation failed.
+    MediaError,
     /// Unexpected internal error.
     InternalError,
 }

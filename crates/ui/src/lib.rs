@@ -8,6 +8,8 @@ pub mod command_palette;
 pub mod dock;
 pub mod history_panel;
 pub mod icons;
+pub mod inspector_panel;
+pub mod media_panel;
 pub mod project_dialogs;
 pub mod settings_window;
 pub mod shortcuts;

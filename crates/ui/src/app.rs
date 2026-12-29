@@ -1,20 +1,27 @@
 //! Main Kiri workspace shell implemented on top of `kiri-engine`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{
-    Area, CentralPanel, CornerRadius, Frame, Key, Margin, Modifiers, Order, Panel, RichText,
-    Stroke, Vec2, ViewportCommand,
+    Area, CentralPanel, ColorImage, CornerRadius, Frame, Key, Margin, Modifiers, Order, Panel,
+    RichText, Stroke, TextureOptions, Vec2, ViewportCommand,
 };
 use egui_tiles::{Behavior, Container, Tile, Tree};
-use kiri_engine::{AppInfo, Engine, PanelId, ThemeMode, now_epoch_ms};
+use kiri_engine::{
+    AppInfo, BinId, Engine, ImportJobEvent, ImportJobHandle, MediaId, PanelId, ProbedImportItem,
+    ThemeMode, ThumbnailEvent, ThumbnailJob, ThumbnailRequest, ThumbnailWorker, now_epoch_ms,
+    spawn_import_job,
+};
 use serde_json::json;
 
 use crate::command_palette::{CommandPaletteState, build_palette_items, draw_command_palette};
 use crate::dock::{KiriTileBehavior, layout_to_tree, paint_island_borders, tree_to_layout};
 use crate::history_panel::HistoryPanelAction;
 use crate::icons::{Icon, icon_widget};
+use crate::media_panel::{MediaPanelAction, MediaPanelState};
 use crate::project_dialogs::{NewProjectDialogState, draw_new_project_dialog};
 use crate::settings_window::{SettingsCategory, SettingsWindowState, draw_settings_window};
 use crate::shortcuts::{format_binding, match_and_consume_shortcut};
@@ -36,15 +43,18 @@ enum TopMenu {
 }
 
 /// Action for an in-flight native OS file picker dialog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FilePickerKind {
     Open,
     SaveAs,
+    ImportFiles,
+    ImportFolder,
+    RelinkMedia(MediaId),
 }
 
 /// Result received from the background native file picker thread.
 enum FilePickerResult {
-    Picked(FilePickerKind, Option<PathBuf>),
+    Picked(FilePickerKind, Vec<PathBuf>),
     Failed(String),
 }
 
@@ -59,6 +69,11 @@ pub struct KiriApp {
     settings_window: SettingsWindowState,
     command_palette: CommandPaletteState,
     new_project_dialog: NewProjectDialogState,
+    media_state: MediaPanelState,
+    import_job: Option<ImportJobHandle>,
+    import_target_bin: Option<BinId>,
+    import_pending_commits: Vec<ProbedImportItem>,
+    thumb_worker: Option<ThumbnailWorker>,
     file_picker_rx: Option<Receiver<FilePickerResult>>,
     status_error: Option<String>,
     about_open: bool,
@@ -87,6 +102,11 @@ impl KiriApp {
             settings_window: SettingsWindowState::default(),
             command_palette: CommandPaletteState::default(),
             new_project_dialog: NewProjectDialogState::default(),
+            media_state: MediaPanelState::default(),
+            import_job: None,
+            import_target_bin: None,
+            import_pending_commits: Vec::new(),
+            thumb_worker: None,
             file_picker_rx: None,
             status_error: None,
             about_open: false,
@@ -132,8 +152,33 @@ impl KiriApp {
                 self.spawn_file_picker(ctx, FilePickerKind::SaveAs);
             }
             "ui.welcome" | "project.close" => {
+                self.cancel_import_job();
+                self.media_state.reset_for_project();
                 let _ = self.engine.execute_envelope("project.close", &json!({}));
                 self.status_error = None;
+            }
+            "ui.import_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                self.spawn_file_picker(ctx, FilePickerKind::ImportFiles);
+            }
+            "ui.import_folder" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                self.spawn_file_picker(ctx, FilePickerKind::ImportFolder);
+            }
+            "media.cache_clear" => {
+                let resp = self
+                    .engine
+                    .execute_envelope("media.cache_clear", &json!({}));
+                if resp.ok {
+                    self.media_state.clear_textures();
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not clear thumbnail cache", resp.error);
+                }
             }
             "ui.settings" => {
                 self.open_settings();
@@ -223,22 +268,52 @@ impl KiriApp {
             .name("kiri-file-picker".into())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut dialog =
-                        rfd::FileDialog::new().add_filter("Kiri project (*.kiri)", &["kiri"]);
+                    let mut dialog = rfd::FileDialog::new();
                     if let Some(dir) = start_dir {
                         dialog = dialog.set_directory(dir);
                     }
-                    match kind {
-                        FilePickerKind::Open => dialog.set_title("Open Kiri Project").pick_file(),
+                    match &kind {
+                        FilePickerKind::Open => dialog
+                            .add_filter("Kiri project (*.kiri)", &["kiri"])
+                            .set_title("Open Kiri Project")
+                            .pick_file()
+                            .into_iter()
+                            .collect(),
                         FilePickerKind::SaveAs => dialog
+                            .add_filter("Kiri project (*.kiri)", &["kiri"])
                             .set_title("Save Kiri Project")
                             .set_file_name(default_file_name)
                             .save_file()
-                            .map(ensure_kiri_extension),
+                            .map(ensure_kiri_extension)
+                            .into_iter()
+                            .collect(),
+                        FilePickerKind::ImportFiles => dialog
+                            .add_filter(
+                                "Media files",
+                                &[
+                                    "mp4", "mov", "mkv", "avi", "webm", "m4v", "mpg", "mpeg",
+                                    "mxf", "mts", "m2ts", "ts", "wav", "mp3", "aac", "m4a", "flac",
+                                    "ogg", "opus", "aiff", "png", "jpg", "jpeg", "bmp", "webp",
+                                    "tif", "tiff", "tga", "exr", "dpx", "gif",
+                                ],
+                            )
+                            .set_title("Import Media")
+                            .pick_files()
+                            .unwrap_or_default(),
+                        FilePickerKind::ImportFolder => dialog
+                            .set_title("Import Media Folder")
+                            .pick_folder()
+                            .into_iter()
+                            .collect(),
+                        FilePickerKind::RelinkMedia(_) => dialog
+                            .set_title("Relink Media File")
+                            .pick_file()
+                            .into_iter()
+                            .collect(),
                     }
                 }));
                 let msg = match outcome {
-                    Ok(path) => FilePickerResult::Picked(kind, path),
+                    Ok(paths) => FilePickerResult::Picked(kind, paths),
                     Err(_) => FilePickerResult::Failed(
                         "The system file dialog stopped unexpectedly.".to_owned(),
                     ),
@@ -254,7 +329,7 @@ impl KiriApp {
         }
     }
 
-    fn poll_file_picker(&mut self) {
+    fn poll_file_picker(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.file_picker_rx else {
             return;
         };
@@ -275,26 +350,279 @@ impl KiriApp {
             return;
         };
         match result {
-            FilePickerResult::Picked(_, None) => {}
-            FilePickerResult::Picked(kind, Some(path)) => {
-                let path_str = path.display().to_string();
-                let (cmd, err_prefix) = match kind {
-                    FilePickerKind::Open => ("project.open", "Could not open project"),
-                    FilePickerKind::SaveAs => ("project.save_as", "Could not save project"),
-                };
-                let resp = self
-                    .engine
-                    .execute_envelope(cmd, &json!({ "path": path_str }));
-                if resp.ok {
-                    self.status_error = None;
-                } else {
-                    self.record_command_error(err_prefix, resp.error);
+            FilePickerResult::Picked(_, paths) if paths.is_empty() => {}
+            FilePickerResult::Picked(FilePickerKind::Open, paths) => {
+                if let Some(path) = paths.first() {
+                    let path_str = path.display().to_string();
+                    let resp = self
+                        .engine
+                        .execute_envelope("project.open", &json!({ "path": path_str }));
+                    if resp.ok {
+                        self.cancel_import_job();
+                        self.media_state.reset_for_project();
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not open project", resp.error);
+                    }
+                }
+            }
+            FilePickerResult::Picked(FilePickerKind::SaveAs, paths) => {
+                if let Some(path) = paths.first() {
+                    let path_str = path.display().to_string();
+                    let resp = self
+                        .engine
+                        .execute_envelope("project.save_as", &json!({ "path": path_str }));
+                    if resp.ok {
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not save project", resp.error);
+                    }
+                }
+            }
+            FilePickerResult::Picked(
+                FilePickerKind::ImportFiles | FilePickerKind::ImportFolder,
+                paths,
+            ) => {
+                self.start_background_import(ctx, paths);
+            }
+            FilePickerResult::Picked(FilePickerKind::RelinkMedia(media_id), paths) => {
+                if let Some(path) = paths.first() {
+                    let resp = self.engine.execute_envelope(
+                        "media.relink",
+                        &json!({
+                            "media_id": media_id.as_str(),
+                            "path": path.display().to_string(),
+                        }),
+                    );
+                    if resp.ok {
+                        self.media_state.invalidate_media(&media_id);
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not relink media", resp.error);
+                    }
                 }
             }
             FilePickerResult::Failed(msg) => {
                 tracing::error!(error = %msg, "native file picker failed");
                 self.status_error = Some(msg);
             }
+        }
+    }
+
+    /// Starts a cancellable multi-threaded import job for files/folders without blocking the UI.
+    pub fn start_background_import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(project) = self.engine.project() else {
+            return;
+        };
+        let default_fps = project.frame_rate;
+        self.cancel_import_job();
+        self.import_target_bin = self.media_state.active_bin_id.clone();
+        self.import_pending_commits.clear();
+        self.media_state.import_errors.clear();
+        self.media_state.show_error_details = false;
+        self.media_state.import_progress = Some((0, paths.len()));
+        self.focus_panel(PanelId::Media);
+
+        let ctx_clone = ctx.clone();
+        let on_progress = Arc::new(move || {
+            ctx_clone.request_repaint();
+        });
+        match spawn_import_job(paths, true, true, default_fps, Some(on_progress)) {
+            Ok(handle) => {
+                self.import_job = Some(handle);
+            }
+            Err(err) => {
+                self.media_state.import_progress = None;
+                self.status_error = Some(format!("Could not start media import: {err}"));
+            }
+        }
+    }
+
+    fn cancel_import_job(&mut self) {
+        if let Some(job) = self.import_job.take() {
+            job.cancel();
+        }
+        self.media_state.import_progress = None;
+        self.flush_pending_import_commits();
+    }
+
+    fn poll_import_job(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        if let Some(job) = &self.import_job {
+            for _ in 0..32 {
+                match job.rx.try_recv() {
+                    Ok(ImportJobEvent::Started { total, truncated }) => {
+                        self.media_state.import_progress = Some((0, total));
+                        if truncated {
+                            self.status_error = Some(
+                                "Folder scan capped at 10,000 files; some files were skipped."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Ok(ImportJobEvent::ItemProbed { done, total, item }) => {
+                        self.media_state.import_progress = Some((done, total));
+                        self.import_pending_commits.push(*item);
+                    }
+                    Ok(ImportJobEvent::ItemFailed { done, total, error }) => {
+                        self.media_state.import_progress = Some((done, total));
+                        self.media_state.import_errors.push(error);
+                    }
+                    Ok(ImportJobEvent::Finished { .. }) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if !finished {
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            }
+        }
+
+        if finished || self.import_pending_commits.len() >= 16 {
+            self.flush_pending_import_commits();
+        }
+        if finished {
+            self.import_job = None;
+            self.media_state.import_progress = None;
+        }
+    }
+
+    fn flush_pending_import_commits(&mut self) {
+        if self.import_pending_commits.is_empty() || self.engine.project().is_none() {
+            self.import_pending_commits.clear();
+            return;
+        }
+        let batch = std::mem::take(&mut self.import_pending_commits);
+        let items_json: Vec<serde_json::Value> = batch
+            .into_iter()
+            .filter_map(|item| {
+                Some(json!({
+                    "name": item.name,
+                    "path": item.path,
+                    "kind": serde_json::to_value(item.kind).ok()?,
+                    "metadata": serde_json::to_value(item.metadata).ok()?,
+                }))
+            })
+            .collect();
+        if items_json.is_empty() {
+            return;
+        }
+        let bin_val = self
+            .import_target_bin
+            .as_ref()
+            .map_or(serde_json::Value::Null, |id| json!(id.as_str()));
+        let resp = self.engine.execute_envelope(
+            "media.commit_import",
+            &json!({ "items": items_json, "bin_id": bin_val }),
+        );
+        if !resp.ok {
+            self.record_command_error("Could not add imported media", resp.error);
+        }
+    }
+
+    fn ensure_thumb_worker(&mut self, ctx: &egui::Context) {
+        if self.thumb_worker.is_some() {
+            return;
+        }
+        let ctx_clone = ctx.clone();
+        let on_ready = Arc::new(move || {
+            ctx_clone.request_repaint();
+        });
+        if let Ok(worker) = ThumbnailWorker::spawn(self.engine.thumbnail_cache(), Some(on_ready)) {
+            self.thumb_worker = Some(worker);
+        }
+    }
+
+    fn enqueue_thumbnail_requests(&mut self, ctx: &egui::Context, ids: Vec<MediaId>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.ensure_thumb_worker(ctx);
+        let Some(project) = self.engine.project() else {
+            return;
+        };
+        let Some(worker) = &self.thumb_worker else {
+            return;
+        };
+        for id in ids {
+            if let Some(item) = project.media.iter().find(|m| m.id == id) {
+                worker.enqueue(ThumbnailJob {
+                    id: id.as_str().to_owned(),
+                    request: ThumbnailRequest {
+                        path: PathBuf::from(&item.path),
+                        kind: item.kind,
+                        duration: item.metadata.duration,
+                        max_width: 192,
+                        max_height: 108,
+                    },
+                });
+            }
+        }
+    }
+
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        let Some(worker) = &self.thumb_worker else {
+            return;
+        };
+        for _ in 0..16 {
+            match worker.rx.try_recv() {
+                Ok(ThumbnailEvent::Ready { id, image }) => {
+                    if let Ok(media_id) = MediaId::parse(&id) {
+                        self.media_state.pending_thumbs.remove(&media_id);
+                        let color_img = ColorImage::from_rgba_unmultiplied(
+                            [image.width as usize, image.height as usize],
+                            &image.rgba,
+                        );
+                        let handle = ctx.load_texture(
+                            format!("kiri-thumb-{id}"),
+                            color_img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.media_state.textures.insert(media_id, handle);
+                    }
+                }
+                Ok(ThumbnailEvent::Unavailable { id, .. }) => {
+                    if let Ok(media_id) = MediaId::parse(&id) {
+                        self.media_state.pending_thumbs.remove(&media_id);
+                        self.media_state.unavailable_thumbs.insert(media_id);
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(project) = self.engine.project() {
+            let valid: HashSet<&MediaId> = project.media.iter().map(|m| &m.id).collect();
+            self.media_state.prune_textures(&valid);
+        }
+    }
+
+    fn handle_os_file_drops(&mut self, ctx: &egui::Context) {
+        if self.engine.project().is_none() {
+            self.media_state.drop_hovered = false;
+            return;
+        }
+        let (hovering, dropped) = ctx.input(|i| {
+            let hovering = !i.raw.hovered_files.is_empty();
+            let dropped: Vec<PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            (hovering, dropped)
+        });
+        self.media_state.drop_hovered = hovering;
+        if !dropped.is_empty() {
+            self.start_background_import(ctx, dropped);
         }
     }
 
@@ -636,6 +964,37 @@ impl KiriApp {
 
                         menu_divider(ui, &self.tokens);
 
+                        let import_sc = self.shortcut_label(&ctx, "ui.import_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Plus),
+                            "Import Media…",
+                            import_sc.as_deref(),
+                            has_project,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_project
+                        {
+                            invoked_command = Some("ui.import_media");
+                        }
+
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Folder),
+                            "Import Folder…",
+                            None,
+                            has_project,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_project
+                        {
+                            invoked_command = Some("ui.import_folder");
+                        }
+
+                        menu_divider(ui, &self.tokens);
+
                         let save_sc = self.shortcut_label(&ctx, "ui.save_project");
                         if menu_row_button_enabled(
                             ui,
@@ -906,6 +1265,8 @@ impl KiriApp {
                         .engine
                         .execute_envelope("project.open", &json!({ "path": path }));
                     if resp.ok {
+                        self.cancel_import_job();
+                        self.media_state.reset_for_project();
                         self.status_error = None;
                     } else {
                         self.record_command_error("Could not open project", resp.error);
@@ -917,6 +1278,8 @@ impl KiriApp {
                         .engine
                         .execute_envelope("recovery.recover", &json!({ "project_id": project_id }));
                     if resp.ok {
+                        self.cancel_import_job();
+                        self.media_state.reset_for_project();
                         self.status_error = None;
                     } else {
                         self.record_command_error("Could not recover project", resp.error);
@@ -932,7 +1295,13 @@ impl KiriApp {
         }
 
         let history = self.engine.history_snapshot();
+        let (media_items, media_bins, project_rate) = self.engine.project().map_or_else(
+            || (Vec::new(), Vec::new(), kiri_engine::FrameRate::FPS_30),
+            |p| (p.media.clone(), p.bins.clone(), p.frame_rate),
+        );
         let mut pending_action = HistoryPanelAction::None;
+        let mut pending_media_action = MediaPanelAction::None;
+        let mut thumb_requests = Vec::new();
         let frame = Frame::new()
             .fill(self.tokens.canvas_bg)
             .inner_margin(Margin {
@@ -943,13 +1312,23 @@ impl KiriApp {
             });
         CentralPanel::default().frame(frame).show(ui, |ui| {
             let mut behavior = KiriTileBehavior::new(&self.tokens, &history);
+            behavior.media_items = &media_items;
+            behavior.media_bins = &media_bins;
+            behavior.project_rate = project_rate;
+            behavior.media_state = Some(&mut self.media_state);
             self.dock_tree.ui(&mut behavior, ui);
             paint_island_borders(ui.painter(), &self.dock_tree, &self.tokens);
             if behavior.layout_edited {
                 self.layout_dirty = true;
             }
             pending_action = behavior.history_action;
+            pending_media_action = behavior.media_action;
+            thumb_requests = behavior.thumb_requests;
         });
+
+        let ctx = ui.ctx().clone();
+        self.enqueue_thumbnail_requests(&ctx, thumb_requests);
+        self.handle_media_action(&ctx, pending_media_action);
 
         match pending_action {
             HistoryPanelAction::None => {}
@@ -989,6 +1368,8 @@ impl KiriApp {
                 }),
             );
             if resp.ok {
+                self.cancel_import_job();
+                self.media_state.reset_for_project();
                 self.status_error = None;
             } else {
                 self.record_command_error("Could not create project", resp.error);
@@ -1011,10 +1392,110 @@ impl KiriApp {
         if actions.dismiss_warning {
             self.engine.clear_settings_warning();
         }
+        if actions.clear_thumbnail_cache {
+            self.dispatch_command(&ctx, "media.cache_clear");
+        }
         if let Some(params) = actions.apply_params {
             self.apply_settings_command(&ctx, &params);
         } else if actions.cancelled || actions.preview_changed {
             self.reapply_theme(&ctx);
+        }
+    }
+
+    fn handle_media_action(&mut self, ctx: &egui::Context, action: MediaPanelAction) {
+        match action {
+            MediaPanelAction::None => {}
+            MediaPanelAction::ImportFiles => self.dispatch_command(ctx, "ui.import_media"),
+            MediaPanelAction::ImportFolder => self.dispatch_command(ctx, "ui.import_folder"),
+            MediaPanelAction::CancelImport => self.cancel_import_job(),
+            MediaPanelAction::CreateBin { name, parent_id } => {
+                let resp = self.engine.execute_envelope(
+                    "bin.create",
+                    &json!({
+                        "name": name,
+                        "parent_id": parent_id.as_ref().map(BinId::as_str),
+                    }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not create bin", resp.error);
+                }
+            }
+            MediaPanelAction::RenameBin { bin_id, name } => {
+                let resp = self.engine.execute_envelope(
+                    "bin.rename",
+                    &json!({ "bin_id": bin_id.as_str(), "name": name }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not rename bin", resp.error);
+                }
+            }
+            MediaPanelAction::RemoveBin { bin_id } => {
+                let resp = self
+                    .engine
+                    .execute_envelope("bin.remove", &json!({ "bin_id": bin_id.as_str() }));
+                if !resp.ok {
+                    self.record_command_error("Could not remove bin", resp.error);
+                }
+            }
+            MediaPanelAction::SetBinLabel { bin_id, label } => {
+                let resp = self.engine.execute_envelope(
+                    "bin.set_label",
+                    &json!({ "bin_id": bin_id.as_str(), "label": label }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not set bin label", resp.error);
+                }
+            }
+            MediaPanelAction::RemoveMedia { media_ids } => {
+                let ids: Vec<&str> = media_ids.iter().map(MediaId::as_str).collect();
+                let resp = self
+                    .engine
+                    .execute_envelope("media.remove", &json!({ "media_ids": ids }));
+                if resp.ok {
+                    for id in &media_ids {
+                        self.media_state.invalidate_media(id);
+                    }
+                } else {
+                    self.record_command_error("Could not remove media", resp.error);
+                }
+            }
+            MediaPanelAction::MoveMedia { media_ids, bin_id } => {
+                let ids: Vec<&str> = media_ids.iter().map(MediaId::as_str).collect();
+                let resp = self.engine.execute_envelope(
+                    "media.move",
+                    &json!({
+                        "media_ids": ids,
+                        "bin_id": bin_id.as_ref().map(BinId::as_str),
+                    }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not move media", resp.error);
+                }
+            }
+            MediaPanelAction::SetMediaLabel { media_ids, label } => {
+                let ids: Vec<&str> = media_ids.iter().map(MediaId::as_str).collect();
+                let resp = self.engine.execute_envelope(
+                    "media.set_label",
+                    &json!({ "media_ids": ids, "label": label }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not set media label", resp.error);
+                }
+            }
+            MediaPanelAction::CheckOffline => {
+                let resp = self
+                    .engine
+                    .execute_envelope("media.check_offline", &json!({}));
+                if !resp.ok {
+                    self.record_command_error("Could not check offline media", resp.error);
+                }
+            }
+            MediaPanelAction::RelinkMedia { media_id } => {
+                self.spawn_file_picker(ctx, FilePickerKind::RelinkMedia(media_id));
+            }
+            MediaPanelAction::FocusInspector => {
+                self.focus_panel(PanelId::Inspector);
+            }
         }
     }
 
@@ -1202,8 +1683,12 @@ fn ensure_kiri_extension(path: PathBuf) -> PathBuf {
 
 impl eframe::App for KiriApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.sync_system_theme_if_needed(ui.ctx());
-        self.poll_file_picker();
+        let ctx = ui.ctx().clone();
+        self.sync_system_theme_if_needed(&ctx);
+        self.poll_file_picker(&ctx);
+        self.poll_import_job(&ctx);
+        self.poll_thumbnails(&ctx);
+        self.handle_os_file_drops(&ctx);
         let _ = self.engine.tick_autosave(now_epoch_ms());
 
         if ui.input(|i| i.viewport().close_requested()) {

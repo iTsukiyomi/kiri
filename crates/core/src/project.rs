@@ -5,11 +5,15 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::id::{ClipId, ProjectId, SequenceId, TrackId};
+use crate::id::{BinId, ClipId, MediaId, ProjectId, SequenceId, TrackId};
+use crate::media::{
+    MAX_BINS_PER_PROJECT, MAX_MEDIA_ITEMS_PER_PROJECT, MediaBin, MediaItem, MediaLabel,
+    MediaMetadata, validate_media_name, validate_media_path,
+};
 use crate::time::{FrameRate, Tick};
 
 /// Current serialized project schema version.
-pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+pub const PROJECT_SCHEMA_VERSION: u32 = 3;
 
 /// Minimum legacy project schema version supported for automatic migration.
 pub const MIN_PROJECT_SCHEMA_VERSION: u32 = 1;
@@ -286,7 +290,7 @@ impl Sequence {
     }
 }
 
-/// Immutable-friendly Kiri project model (schema v2).
+/// Immutable-friendly Kiri project model (schema v3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// Schema version for forward-compatible loading and migrations.
@@ -309,9 +313,15 @@ pub struct Project {
     /// Sequences belonging to this project.
     #[serde(default)]
     pub sequences: Vec<Sequence>,
+    /// Media library bins (folders).
+    #[serde(default)]
+    pub bins: Vec<MediaBin>,
+    /// Imported non-destructive media assets.
+    #[serde(default)]
+    pub media: Vec<MediaItem>,
 }
 
-/// Legacy v1 project format from Steps 01-03, migrated transparently to v2 on load.
+/// Legacy v1 project format from Steps 01-03, migrated transparently to v3 on load.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectV1 {
@@ -322,6 +332,23 @@ struct ProjectV1 {
     height: u32,
     frame_rate: FrameRate,
     revision: u64,
+}
+
+/// Legacy v2 project format from Step 04, migrated transparently to v3 on load.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectV2 {
+    schema_version: u32,
+    id: ProjectId,
+    name: String,
+    width: u32,
+    height: u32,
+    frame_rate: FrameRate,
+    revision: u64,
+    #[serde(default)]
+    active_sequence_id: Option<SequenceId>,
+    #[serde(default)]
+    sequences: Vec<Sequence>,
 }
 
 impl Project {
@@ -348,6 +375,8 @@ impl Project {
             revision: 0,
             active_sequence_id: Some(seq_id),
             sequences: vec![main_seq],
+            bins: Vec::new(),
+            media: Vec::new(),
         };
         project.validate()?;
         Ok(project)
@@ -391,13 +420,35 @@ impl Project {
                     revision: v1.revision,
                     active_sequence_id: Some(seq_id),
                     sequences: vec![main_seq],
+                    bins: Vec::new(),
+                    media: Vec::new(),
                 };
                 migrated.validate()?;
                 Ok((migrated, Some(v1.schema_version)))
             }
+            2 => {
+                let v2: ProjectV2 = serde_json::from_slice(bytes).map_err(|err| {
+                    CoreError::InvalidProjectModel(format!("invalid v2 project JSON: {err}"))
+                })?;
+                let migrated = Self {
+                    schema_version: PROJECT_SCHEMA_VERSION,
+                    id: v2.id,
+                    name: v2.name,
+                    width: v2.width,
+                    height: v2.height,
+                    frame_rate: v2.frame_rate,
+                    revision: v2.revision,
+                    active_sequence_id: v2.active_sequence_id,
+                    sequences: v2.sequences,
+                    bins: Vec::new(),
+                    media: Vec::new(),
+                };
+                migrated.validate()?;
+                Ok((migrated, Some(v2.schema_version)))
+            }
             PROJECT_SCHEMA_VERSION => {
                 let project: Self = serde_json::from_slice(bytes).map_err(|err| {
-                    CoreError::InvalidProjectModel(format!("invalid v2 project JSON: {err}"))
+                    CoreError::InvalidProjectModel(format!("invalid v3 project JSON: {err}"))
                 })?;
                 project.validate()?;
                 Ok((project, None))
@@ -449,6 +500,71 @@ impl Project {
                 "active sequence id '{}' does not exist",
                 active
             )));
+        }
+
+        // Validate bins: bounds, uniqueness, parent existence, and acyclicity.
+        if self.bins.len() > MAX_BINS_PER_PROJECT {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "project exceeds max of {MAX_BINS_PER_PROJECT} bins"
+            )));
+        }
+        let mut bin_parents = std::collections::BTreeMap::new();
+        for bin in &self.bins {
+            bin.validate()?;
+            if bin_parents
+                .insert(bin.id.as_str(), bin.parent_id.as_deref_str())
+                .is_some()
+            {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "duplicate bin id '{}'",
+                    bin.id
+                )));
+            }
+        }
+        for bin in &self.bins {
+            let mut visited = BTreeSet::new();
+            visited.insert(bin.id.as_str());
+            let mut curr = bin.parent_id.as_deref_str();
+            while let Some(parent_id) = curr {
+                if !bin_parents.contains_key(parent_id) {
+                    return Err(CoreError::InvalidProjectModel(format!(
+                        "bin '{}' references missing parent '{}'",
+                        bin.id, parent_id
+                    )));
+                }
+                if !visited.insert(parent_id) {
+                    return Err(CoreError::InvalidProjectModel(format!(
+                        "bin hierarchy contains a cycle at '{}'",
+                        parent_id
+                    )));
+                }
+                curr = bin_parents.get(parent_id).copied().flatten();
+            }
+        }
+
+        // Validate media items: bounds, uniqueness, and valid bin references.
+        if self.media.len() > MAX_MEDIA_ITEMS_PER_PROJECT {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "project exceeds max of {MAX_MEDIA_ITEMS_PER_PROJECT} media items"
+            )));
+        }
+        let mut seen_media = BTreeSet::new();
+        for item in &self.media {
+            item.validate()?;
+            if !seen_media.insert(item.id.as_str()) {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "duplicate media id '{}'",
+                    item.id
+                )));
+            }
+            if let Some(bin_id) = &item.bin_id
+                && !bin_parents.contains_key(bin_id.as_str())
+            {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "media item '{}' references missing bin '{}'",
+                    item.id, bin_id
+                )));
+            }
         }
         Ok(())
     }
@@ -625,6 +741,247 @@ impl Project {
             .sum()
     }
 
+    /// Returns a new copy with a media bin added and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if validation fails or revision overflows.
+    pub fn with_added_bin(&self, bin: MediaBin) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        next.bins.push(bin);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with a bin renamed and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the bin is missing, name is invalid, or revision overflows.
+    pub fn with_renamed_bin(&self, bin_id: &BinId, name: &str) -> Result<Self, CoreError> {
+        let validated = validate_media_name(name, "bin")?;
+        let mut next = self.clone();
+        let bin = next
+            .bins
+            .iter_mut()
+            .find(|b| &b.id == bin_id)
+            .ok_or_else(|| CoreError::InvalidProjectModel(format!("bin '{bin_id}' not found")))?;
+        bin.name = validated;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with a bin's label updated and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the bin is missing or revision overflows.
+    pub fn with_bin_label(&self, bin_id: &BinId, label: MediaLabel) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        let bin = next
+            .bins
+            .iter_mut()
+            .find(|b| &b.id == bin_id)
+            .ok_or_else(|| CoreError::InvalidProjectModel(format!("bin '{bin_id}' not found")))?;
+        bin.label = label;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with `bin_id` removed. Nested bins and media items are safely
+    /// re-parented to the removed bin's parent (or root) so nothing is lost.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the bin is missing or revision overflows.
+    pub fn with_removed_bin(&self, bin_id: &BinId) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        let Some(pos) = next.bins.iter().position(|b| &b.id == bin_id) else {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "bin '{bin_id}' not found"
+            )));
+        };
+        let parent_id = next.bins.remove(pos).parent_id;
+        for child in &mut next.bins {
+            if child.parent_id.as_ref() == Some(bin_id) {
+                child.parent_id = parent_id.clone();
+            }
+        }
+        for item in &mut next.media {
+            if item.bin_id.as_ref() == Some(bin_id) {
+                item.bin_id = parent_id.clone();
+            }
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with one or more media items appended and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if validation fails or revision overflows.
+    pub fn with_added_media_batch(&self, items: Vec<MediaItem>) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        next.media.extend(items);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with the specified media IDs removed and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if no matching media item existed or revision overflows.
+    pub fn with_removed_media(&self, media_ids: &[MediaId]) -> Result<(Self, usize), CoreError> {
+        let id_set: BTreeSet<&str> = media_ids.iter().map(MediaId::as_str).collect();
+        let mut next = self.clone();
+        let before = next.media.len();
+        next.media.retain(|m| !id_set.contains(m.id.as_str()));
+        let removed = before - next.media.len();
+        if removed == 0 {
+            return Err(CoreError::InvalidProjectModel(
+                "no matching media items found to remove".into(),
+            ));
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok((next, removed))
+    }
+
+    /// Returns a new copy with matching media items moved to `bin_id` (`None` = root).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the target bin does not exist, no items matched, or revision overflows.
+    pub fn with_media_moved_to_bin(
+        &self,
+        media_ids: &[MediaId],
+        bin_id: Option<&BinId>,
+    ) -> Result<(Self, usize), CoreError> {
+        if let Some(target) = bin_id
+            && !self.bins.iter().any(|b| &b.id == target)
+        {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "bin '{target}' not found"
+            )));
+        }
+        let id_set: BTreeSet<&str> = media_ids.iter().map(MediaId::as_str).collect();
+        let mut next = self.clone();
+        let mut moved = 0_usize;
+        for item in &mut next.media {
+            if id_set.contains(item.id.as_str()) {
+                item.bin_id = bin_id.cloned();
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            return Err(CoreError::InvalidProjectModel(
+                "no matching media items found to move".into(),
+            ));
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok((next, moved))
+    }
+
+    /// Returns a new copy with matching media items assigned `label`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if no items matched or revision overflows.
+    pub fn with_media_label(
+        &self,
+        media_ids: &[MediaId],
+        label: MediaLabel,
+    ) -> Result<(Self, usize), CoreError> {
+        let id_set: BTreeSet<&str> = media_ids.iter().map(MediaId::as_str).collect();
+        let mut next = self.clone();
+        let mut updated = 0_usize;
+        for item in &mut next.media {
+            if id_set.contains(item.id.as_str()) {
+                item.label = label;
+                updated += 1;
+            }
+        }
+        if updated == 0 {
+            return Err(CoreError::InvalidProjectModel(
+                "no matching media items found to label".into(),
+            ));
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        Ok((next, updated))
+    }
+
+    /// Returns a new copy with `media_id` relinked to a new path and metadata.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the item is missing, path/metadata invalid, or revision overflows.
+    pub fn with_media_relinked(
+        &self,
+        media_id: &MediaId,
+        new_path: &str,
+        new_name: &str,
+        metadata: MediaMetadata,
+    ) -> Result<Self, CoreError> {
+        let validated_path = validate_media_path(new_path)?;
+        let validated_name = validate_media_name(new_name, "media")?;
+        metadata.validate()?;
+        let mut next = self.clone();
+        let item = next
+            .media
+            .iter_mut()
+            .find(|m| &m.id == media_id)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("media item '{media_id}' not found"))
+            })?;
+        item.path = validated_path;
+        item.name = validated_name;
+        item.metadata = metadata;
+        item.offline = false;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Updates offline flags for media items without bumping undo history when unchanged.
+    /// Returns `true` if any item's offline status changed.
+    pub fn apply_offline_statuses(&mut self, statuses: &[(MediaId, bool)]) -> bool {
+        let mut changed = false;
+        for (id, is_offline) in statuses {
+            if let Some(item) = self.media.iter_mut().find(|m| &m.id == id)
+                && item.offline != *is_offline
+            {
+                item.offline = *is_offline;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Builds a lightweight JSON-friendly summary of the project.
     #[must_use]
     pub fn summary(&self, can_undo: bool, can_redo: bool) -> ProjectSummary {
@@ -639,6 +996,8 @@ impl Project {
             sequence_count: self.sequences.len(),
             track_count: self.track_count(),
             clip_count: self.clip_count(),
+            media_count: self.media.len(),
+            bin_count: self.bins.len(),
             can_undo,
             can_redo,
         }
@@ -661,8 +1020,22 @@ pub struct ProjectSummary {
     pub track_count: usize,
     #[serde(default)]
     pub clip_count: usize,
+    #[serde(default)]
+    pub media_count: usize,
+    #[serde(default)]
+    pub bin_count: usize,
     pub can_undo: bool,
     pub can_redo: bool,
+}
+
+trait OptionBinIdExt {
+    fn as_deref_str(&self) -> Option<&str>;
+}
+
+impl OptionBinIdExt for Option<BinId> {
+    fn as_deref_str(&self) -> Option<&str> {
+        self.as_ref().map(BinId::as_str)
+    }
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
@@ -805,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_v1_project_to_v2() {
+    fn migrates_legacy_v1_project_to_v3() {
         let v1 = r#"{
             "schema_version": 1,
             "id": "proj-legacy",
@@ -823,6 +1196,64 @@ mod tests {
         assert_eq!(project.sequences.len(), 1);
         assert_eq!(project.track_count(), 2);
         assert_eq!(project.sequences[0].width, 1280);
+        assert!(project.bins.is_empty());
+        assert!(project.media.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_v2_project_to_v3() {
+        let v2 = r#"{
+            "schema_version": 2,
+            "id": "proj-v2",
+            "name": "V2 Cut",
+            "width": 1920,
+            "height": 1080,
+            "frame_rate": { "num": 30, "den": 1 },
+            "revision": 2,
+            "active_sequence_id": "seq-1",
+            "sequences": [{
+                "id": "seq-1",
+                "name": "Main Sequence",
+                "width": 1920,
+                "height": 1080,
+                "frame_rate": { "num": 30, "den": 1 },
+                "tracks": []
+            }]
+        }"#;
+        let (project, migrated_from) = Project::from_json_bytes(v2.as_bytes()).unwrap();
+        assert_eq!(migrated_from, Some(2));
+        assert_eq!(project.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(project.name, "V2 Cut");
+        assert!(project.bins.is_empty());
+        assert!(project.media.is_empty());
+    }
+
+    #[test]
+    fn rejects_bin_cycles_and_orphan_media() {
+        let mut p = sample_project();
+        let a = BinId::parse("bin-a").unwrap();
+        let b = BinId::parse("bin-b").unwrap();
+        p.bins = vec![
+            MediaBin::new(a.clone(), "A", Some(b.clone()), MediaLabel::None).unwrap(),
+            MediaBin::new(b.clone(), "B", Some(a.clone()), MediaLabel::None).unwrap(),
+        ];
+        assert!(p.validate().is_err());
+
+        let mut p2 = sample_project();
+        let orphan = MediaItem::new(
+            MediaId::parse("med-1").unwrap(),
+            "clip.mp4",
+            "clip.mp4",
+            crate::media::MediaKind::Video,
+            Some(BinId::parse("bin-missing").unwrap()),
+            MediaLabel::None,
+            MediaMetadata::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        p2.media.push(orphan);
+        assert!(p2.validate().is_err());
     }
 
     #[test]

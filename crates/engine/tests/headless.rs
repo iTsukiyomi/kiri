@@ -535,3 +535,191 @@ fn engine_exec_ok(engine: &mut Engine, id: &str, params: &serde_json::Value) -> 
     assert!(resp.ok, "{id} failed: {:?}", resp.error);
     resp.data.unwrap()
 }
+
+#[test]
+fn sequence_track_clip_commands_and_undo_work_headlessly() {
+    let mut engine = Engine::new();
+    let created = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Multi" }));
+    assert_eq!(created["schema_version"], 2);
+    assert_eq!(created["sequence_count"], 1);
+    assert_eq!(created["track_count"], 2);
+
+    let seq = engine_exec_ok(
+        &mut engine,
+        "sequence.add",
+        &json!({ "name": "Teaser", "width": 1280, "height": 720, "fps_num": 24, "fps_den": 1 }),
+    );
+    let seq_id = seq["sequence_id"].as_str().unwrap().to_owned();
+    assert_eq!(seq["project"]["sequence_count"], 2);
+
+    let trk = engine_exec_ok(
+        &mut engine,
+        "track.add",
+        &json!({ "sequence_id": seq_id, "name": "V2", "kind": "video" }),
+    );
+    let trk_id = trk["track_id"].as_str().unwrap().to_owned();
+
+    let clip = engine_exec_ok(
+        &mut engine,
+        "clip.add",
+        &json!({
+            "sequence_id": seq_id,
+            "track_id": trk_id,
+            "name": "Shot 1",
+            "source_id": "src-a",
+            "start_ticks": 0,
+            "duration_ticks": 254_016_000_000_i64
+        }),
+    );
+    let clip_id = clip["clip_id"].as_str().unwrap().to_owned();
+    assert_eq!(clip["project"]["clip_count"], 1);
+
+    // Overlapping clip must be rejected cleanly.
+    let overlap = engine.execute_envelope(
+        "clip.add",
+        &json!({
+            "sequence_id": seq_id,
+            "track_id": trk_id,
+            "name": "Bad",
+            "source_id": "src-b",
+            "start_ticks": 1000,
+            "duration_ticks": 5000
+        }),
+    );
+    assert!(!overlap.ok);
+    assert_eq!(overlap.error.unwrap().code, ErrorCode::ValidationError);
+
+    let _ = engine_exec_ok(
+        &mut engine,
+        "clip.remove",
+        &json!({ "sequence_id": seq_id, "track_id": trk_id, "clip_id": clip_id }),
+    );
+    assert_eq!(engine.project().unwrap().clip_count(), 0);
+
+    // Undo restores the removed clip.
+    let undone = engine_exec_ok(&mut engine, "project.undo", &json!({}));
+    assert_eq!(undone["project"]["clip_count"], 1);
+}
+
+#[test]
+fn v1_project_migrates_to_v2_and_recent_list_persists() {
+    let dir = temp_dir("v1-migrate");
+    let settings_path = dir.join("settings.json");
+    let legacy_path = dir.join("old.kiri");
+    let save_as_path = dir.join("migrated.kiri");
+
+    let v1_json = r#"{
+        "schema_version": 1,
+        "id": "proj-v1",
+        "name": "Old Project",
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": { "num": 30, "den": 1 },
+        "revision": 4
+    }"#;
+    fs::write(&legacy_path, v1_json).unwrap();
+
+    let mut engine = Engine::with_settings_path(settings_path.clone());
+    let opened = engine_exec_ok(
+        &mut engine,
+        "project.open",
+        &json!({ "path": legacy_path.to_str().unwrap() }),
+    );
+    assert_eq!(opened["schema_version"], 2);
+    assert_eq!(opened["sequence_count"], 1);
+    assert_eq!(opened["revision"], 4);
+
+    let _ = engine_exec_ok(
+        &mut engine,
+        "project.save_as",
+        &json!({ "path": save_as_path.to_str().unwrap() }),
+    );
+    assert!(save_as_path.exists());
+
+    let recent = engine_exec_ok(&mut engine, "recent.list", &json!({}));
+    let list = recent["recent_projects"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0], save_as_path.to_str().unwrap());
+
+    let _ = engine_exec_ok(&mut engine, "recent.clear", &json!({}));
+    let cleared = engine_exec_ok(&mut engine, "recent.list", &json!({}));
+    assert!(cleared["recent_projects"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rolling_autosave_prunes_old_versions_and_journal_recovers_after_crash() {
+    let dir = temp_dir("autosave-journal");
+    let settings_path = dir.join("settings.json");
+
+    let mut engine = Engine::with_settings_path(settings_path.clone());
+    let _ = engine_exec_ok(
+        &mut engine,
+        "settings.set",
+        &json!({ "autosave_interval_secs": 10, "autosave_versions_to_keep": 2 }),
+    );
+    let created = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Unsafe" }));
+    let project_id = created["id"].as_str().unwrap().to_owned();
+
+    // Perform 4 edits and trigger 4 rolling autosaves at distinct timestamps.
+    for i in 1..=4 {
+        let _ = engine_exec_ok(
+            &mut engine,
+            "project.rename",
+            &json!({ "name": format!("Edit {i}") }),
+        );
+        let ts = 1_700_000_000_000_u64 + (i as u64) * 1000;
+        let _ = kiri_engine::write_autosave(
+            engine.data_dir().unwrap(),
+            engine.project().unwrap(),
+            engine.settings().autosave_versions_to_keep,
+            ts,
+        )
+        .unwrap();
+    }
+
+    let autosaves = engine_exec_ok(&mut engine, "autosave.list", &json!({}));
+    let versions = autosaves["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "expected pruning to keep newest 2");
+    assert_eq!(versions[0]["revision"], 4);
+    assert_eq!(versions[1]["revision"], 3);
+
+    // Append a torn trailing line to simulate a mid-write hard crash.
+    let journal_path = kiri_engine::journal_file_path(engine.data_dir().unwrap(), &project_id);
+    assert!(journal_path.exists());
+    let mut raw = fs::read_to_string(&journal_path).unwrap();
+    raw.push_str(r#"{"seq":99,"broken"#);
+    fs::write(&journal_path, raw).unwrap();
+
+    // Simulate process death by dropping engine without saving/closing cleanly.
+    drop(engine);
+
+    let mut restarted = Engine::with_settings_path(settings_path);
+    let candidates = engine_exec_ok(&mut restarted, "recovery.list", &json!({}));
+    let cands = candidates["candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0]["project_id"], project_id);
+    assert_eq!(cands[0]["project_name"], "Edit 4");
+
+    let recovered = engine_exec_ok(
+        &mut restarted,
+        "recovery.recover",
+        &json!({ "project_id": project_id }),
+    );
+    assert_eq!(recovered["project"]["name"], "Edit 4");
+    assert_eq!(recovered["recovered_entries"], 4);
+
+    // Saving cleanly removes the dirty recovery journal.
+    let saved_path = dir.join("recovered.kiri");
+    let _ = engine_exec_ok(
+        &mut restarted,
+        "project.save_as",
+        &json!({ "path": saved_path.to_str().unwrap() }),
+    );
+    assert!(!journal_path.exists());
+    let after_save = engine_exec_ok(&mut restarted, "recovery.list", &json!({}));
+    assert!(after_save["candidates"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

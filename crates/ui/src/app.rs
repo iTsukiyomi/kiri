@@ -1,17 +1,21 @@
 //! Main Kiri workspace shell implemented on top of `kiri-engine`.
 
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use egui::{
     Area, CentralPanel, CornerRadius, Frame, Key, Margin, Modifiers, Order, Panel, RichText,
     Stroke, Vec2, ViewportCommand,
 };
 use egui_tiles::{Behavior, Container, Tile, Tree};
-use kiri_engine::{AppInfo, Engine, PanelId, ThemeMode};
+use kiri_engine::{AppInfo, Engine, PanelId, ThemeMode, now_epoch_ms};
 use serde_json::json;
 
 use crate::command_palette::{CommandPaletteState, build_palette_items, draw_command_palette};
 use crate::dock::{KiriTileBehavior, layout_to_tree, paint_island_borders, tree_to_layout};
 use crate::history_panel::HistoryPanelAction;
 use crate::icons::{Icon, icon_widget};
+use crate::project_dialogs::{NewProjectDialogState, draw_new_project_dialog};
 use crate::settings_window::{SettingsCategory, SettingsWindowState, draw_settings_window};
 use crate::shortcuts::{format_binding, match_and_consume_shortcut};
 use crate::theme::{
@@ -20,6 +24,7 @@ use crate::theme::{
     dialog_frame, draw_dialog_header, menu_bar_pill, menu_divider, menu_popup_frame,
     menu_row_button_enabled, resolve_is_dark,
 };
+use crate::welcome::{WelcomeAction, draw_welcome_screen};
 
 /// Top menu bar menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +33,19 @@ enum TopMenu {
     Edit,
     View,
     Help,
+}
+
+/// Action for an in-flight native OS file picker dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePickerKind {
+    Open,
+    SaveAs,
+}
+
+/// Result received from the background native file picker thread.
+enum FilePickerResult {
+    Picked(FilePickerKind, Option<PathBuf>),
+    Failed(String),
 }
 
 /// Native desktop shell state. All commands, settings, history, and layout go through [`Engine`].
@@ -40,6 +58,8 @@ pub struct KiriApp {
     open_menu: Option<TopMenu>,
     settings_window: SettingsWindowState,
     command_palette: CommandPaletteState,
+    new_project_dialog: NewProjectDialogState,
+    file_picker_rx: Option<Receiver<FilePickerResult>>,
     status_error: Option<String>,
     about_open: bool,
     about_pos: Option<egui::Pos2>,
@@ -66,6 +86,8 @@ impl KiriApp {
             open_menu: None,
             settings_window: SettingsWindowState::default(),
             command_palette: CommandPaletteState::default(),
+            new_project_dialog: NewProjectDialogState::default(),
+            file_picker_rx: None,
             status_error: None,
             about_open: false,
             about_pos: None,
@@ -79,7 +101,39 @@ impl KiriApp {
         self.open_menu = None;
         match command_id {
             "app.quit" => {
+                self.engine.mark_clean_close();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            "ui.new_project" => {
+                self.new_project_dialog.open_fresh();
+            }
+            "ui.open_project" => {
+                self.spawn_file_picker(ctx, FilePickerKind::Open);
+            }
+            "ui.save_project" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                if self.engine.project_path().is_some() {
+                    let resp = self.engine.execute_envelope("project.save", &json!({}));
+                    if resp.ok {
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not save project", resp.error);
+                    }
+                } else {
+                    self.spawn_file_picker(ctx, FilePickerKind::SaveAs);
+                }
+            }
+            "ui.save_as" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                self.spawn_file_picker(ctx, FilePickerKind::SaveAs);
+            }
+            "ui.welcome" | "project.close" => {
+                let _ = self.engine.execute_envelope("project.close", &json!({}));
+                self.status_error = None;
             }
             "ui.settings" => {
                 self.open_settings();
@@ -134,6 +188,112 @@ impl KiriApp {
                 } else {
                     self.record_command_error(&format!("Command '{other}' failed"), resp.error);
                 }
+            }
+        }
+    }
+
+    fn spawn_file_picker(&mut self, ctx: &egui::Context, kind: FilePickerKind) {
+        if self.file_picker_rx.is_some() {
+            return;
+        }
+        let start_dir = self
+            .engine
+            .project_path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.engine
+                    .settings()
+                    .recent_projects
+                    .first()
+                    .and_then(|s| Path::new(s).parent().map(Path::to_path_buf))
+            })
+            .filter(|p| p.is_dir());
+
+        let default_file_name = self.engine.project().map_or_else(
+            || "Untitled Project.kiri".to_owned(),
+            |p| suggested_project_filename(&p.name),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        self.file_picker_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("kiri-file-picker".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut dialog =
+                        rfd::FileDialog::new().add_filter("Kiri project (*.kiri)", &["kiri"]);
+                    if let Some(dir) = start_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    match kind {
+                        FilePickerKind::Open => dialog.set_title("Open Kiri Project").pick_file(),
+                        FilePickerKind::SaveAs => dialog
+                            .set_title("Save Kiri Project")
+                            .set_file_name(default_file_name)
+                            .save_file()
+                            .map(ensure_kiri_extension),
+                    }
+                }));
+                let msg = match outcome {
+                    Ok(path) => FilePickerResult::Picked(kind, path),
+                    Err(_) => FilePickerResult::Failed(
+                        "The system file dialog stopped unexpectedly.".to_owned(),
+                    ),
+                };
+                let _ = tx.send(msg);
+                ctx_clone.request_repaint();
+            });
+
+        if let Err(err) = spawned {
+            self.file_picker_rx = None;
+            tracing::error!(error = %err, "failed to launch file picker thread");
+            self.status_error = Some(format!("Could not open file picker: {err}"));
+        }
+    }
+
+    fn poll_file_picker(&mut self) {
+        let Some(rx) = &self.file_picker_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(msg) => {
+                self.file_picker_rx = None;
+                Some(msg)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.file_picker_rx = None;
+                Some(FilePickerResult::Failed(
+                    "The system file dialog closed unexpectedly.".to_owned(),
+                ))
+            }
+        };
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            FilePickerResult::Picked(_, None) => {}
+            FilePickerResult::Picked(kind, Some(path)) => {
+                let path_str = path.display().to_string();
+                let (cmd, err_prefix) = match kind {
+                    FilePickerKind::Open => ("project.open", "Could not open project"),
+                    FilePickerKind::SaveAs => ("project.save_as", "Could not save project"),
+                };
+                let resp = self
+                    .engine
+                    .execute_envelope(cmd, &json!({ "path": path_str }));
+                if resp.ok {
+                    self.status_error = None;
+                } else {
+                    self.record_command_error(err_prefix, resp.error);
+                }
+            }
+            FilePickerResult::Failed(msg) => {
+                tracing::error!(error = %msg, "native file picker failed");
+                self.status_error = Some(msg);
             }
         }
     }
@@ -264,6 +424,12 @@ impl KiriApp {
         self.command_palette.open
     }
 
+    /// Returns whether the New Project dialog is currently visible.
+    #[must_use]
+    pub const fn is_new_project_open(&self) -> bool {
+        self.new_project_dialog.open
+    }
+
     /// Returns the active engine reference (for inspection in tests).
     #[must_use]
     pub const fn engine(&self) -> &Engine {
@@ -345,6 +511,10 @@ impl KiriApp {
             (TopMenu::View, egui::Rect::NOTHING, false),
             (TopMenu::Help, egui::Rect::NOTHING, false),
         ];
+        let project_badge = self
+            .engine
+            .project()
+            .map(|p| (p.name.clone(), self.engine.is_project_dirty()));
 
         Panel::top("menu_bar")
             .exact_size(MENU_BAR_HEIGHT)
@@ -389,6 +559,23 @@ impl KiriApp {
                             };
                         }
                     }
+
+                    if let Some((name, dirty)) = &project_badge {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(SPACE_1);
+                            if *dirty {
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+                                ui.painter()
+                                    .circle_filled(dot_r.center(), 3.0, self.tokens.accent);
+                            }
+                            ui.label(
+                                RichText::new(name)
+                                    .size(FONT_SIZE_SMALL)
+                                    .color(self.tokens.text_secondary),
+                            );
+                        });
+                    }
                 });
             });
 
@@ -409,6 +596,7 @@ impl KiriApp {
 
         let ctx = ui.ctx().clone();
         let history = self.engine.history_snapshot();
+        let has_project = self.engine.project().is_some();
         let mut invoked_command: Option<&'static str> = None;
 
         let popup_pos = egui::pos2(anchor_rect.left(), anchor_rect.bottom() + 2.0);
@@ -418,6 +606,82 @@ impl KiriApp {
             .show(ui.ctx(), |ui| {
                 menu_popup_frame(&self.tokens).show(ui, |ui| match active_menu {
                     TopMenu::File => {
+                        let new_sc = self.shortcut_label(&ctx, "ui.new_project");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Plus),
+                            "New Project…",
+                            new_sc.as_deref(),
+                            true,
+                            &self.tokens,
+                        )
+                        .clicked()
+                        {
+                            invoked_command = Some("ui.new_project");
+                        }
+
+                        let open_sc = self.shortcut_label(&ctx, "ui.open_project");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Folder),
+                            "Open Project…",
+                            open_sc.as_deref(),
+                            true,
+                            &self.tokens,
+                        )
+                        .clicked()
+                        {
+                            invoked_command = Some("ui.open_project");
+                        }
+
+                        menu_divider(ui, &self.tokens);
+
+                        let save_sc = self.shortcut_label(&ctx, "ui.save_project");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Save),
+                            "Save",
+                            save_sc.as_deref(),
+                            has_project,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_project
+                        {
+                            invoked_command = Some("ui.save_project");
+                        }
+
+                        let save_as_sc = self.shortcut_label(&ctx, "ui.save_as");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Save),
+                            "Save As…",
+                            save_as_sc.as_deref(),
+                            has_project,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_project
+                        {
+                            invoked_command = Some("ui.save_as");
+                        }
+
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Restore),
+                            "Close Project",
+                            None,
+                            has_project,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_project
+                        {
+                            invoked_command = Some("project.close");
+                        }
+
+                        menu_divider(ui, &self.tokens);
+
                         let settings_sc = self.shortcut_label(&ctx, "ui.settings");
                         if menu_row_button_enabled(
                             ui,
@@ -427,7 +691,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Open settings")
                         .clicked()
                         {
                             invoked_command = Some("ui.settings");
@@ -444,7 +707,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Close Kiri")
                         .clicked()
                         {
                             invoked_command = Some("app.quit");
@@ -460,7 +722,6 @@ impl KiriApp {
                             history.can_undo,
                             &self.tokens,
                         )
-                        .on_hover_text("Undo the most recent edit")
                         .clicked()
                             && history.can_undo
                         {
@@ -476,7 +737,6 @@ impl KiriApp {
                             history.can_redo,
                             &self.tokens,
                         )
-                        .on_hover_text("Re-apply the most recently undone edit")
                         .clicked()
                             && history.can_redo
                         {
@@ -493,7 +753,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Search and run any command")
                         .clicked()
                         {
                             invoked_command = Some("ui.command_palette");
@@ -508,7 +767,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Focus the History panel")
                         .clicked()
                         {
                             invoked_command = Some("ui.history");
@@ -525,7 +783,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Restore the default panel arrangement")
                         .clicked()
                         {
                             invoked_command = Some("layout.reset");
@@ -541,7 +798,6 @@ impl KiriApp {
                             true,
                             &self.tokens,
                         )
-                        .on_hover_text("Show version and licence information")
                         .clicked()
                         {
                             invoked_command = Some("ui.about");
@@ -619,6 +875,62 @@ impl KiriApp {
     }
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
+        if self.engine.project().is_none() {
+            let ctx = ui.ctx().clone();
+            let recent = self.engine.settings().recent_projects.clone();
+            let recovery = self.engine.recovery_candidates();
+            let new_sc = self.shortcut_label(&ctx, "ui.new_project");
+            let open_sc = self.shortcut_label(&ctx, "ui.open_project");
+            let pal_sc = self.shortcut_label(&ctx, "ui.command_palette");
+            let mut action = WelcomeAction::None;
+
+            let frame = Frame::new().fill(self.tokens.canvas_bg);
+            CentralPanel::default().frame(frame).show(ui, |ui| {
+                action = draw_welcome_screen(
+                    ui,
+                    &recent,
+                    &recovery,
+                    new_sc.as_deref(),
+                    open_sc.as_deref(),
+                    pal_sc.as_deref(),
+                    &self.tokens,
+                );
+            });
+
+            match action {
+                WelcomeAction::None => {}
+                WelcomeAction::NewProject => self.dispatch_command(&ctx, "ui.new_project"),
+                WelcomeAction::OpenProject => self.dispatch_command(&ctx, "ui.open_project"),
+                WelcomeAction::OpenRecent(path) => {
+                    let resp = self
+                        .engine
+                        .execute_envelope("project.open", &json!({ "path": path }));
+                    if resp.ok {
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not open project", resp.error);
+                    }
+                }
+                WelcomeAction::ClearRecent => self.dispatch_command(&ctx, "recent.clear"),
+                WelcomeAction::Recover(project_id) => {
+                    let resp = self
+                        .engine
+                        .execute_envelope("recovery.recover", &json!({ "project_id": project_id }));
+                    if resp.ok {
+                        self.status_error = None;
+                    } else {
+                        self.record_command_error("Could not recover project", resp.error);
+                    }
+                }
+                WelcomeAction::DiscardRecovery(project_id) => {
+                    let _ = self
+                        .engine
+                        .execute_envelope("recovery.discard", &json!({ "project_id": project_id }));
+                }
+            }
+            return;
+        }
+
         let history = self.engine.history_snapshot();
         let mut pending_action = HistoryPanelAction::None;
         let frame = Frame::new()
@@ -662,6 +974,26 @@ impl KiriApp {
         }
 
         self.commit_layout_if_settled(ui);
+    }
+
+    fn draw_project_dialogs(&mut self, ui: &mut egui::Ui) {
+        if let Some(req) = draw_new_project_dialog(ui, &mut self.new_project_dialog, &self.tokens) {
+            let resp = self.engine.execute_envelope(
+                "project.new",
+                &json!({
+                    "name": req.name,
+                    "width": req.width,
+                    "height": req.height,
+                    "fps_num": req.fps.num(),
+                    "fps_den": req.fps.den(),
+                }),
+            );
+            if resp.ok {
+                self.status_error = None;
+            } else {
+                self.record_command_error("Could not create project", resp.error);
+            }
+        }
     }
 
     fn draw_settings_window(&mut self, ui: &mut egui::Ui) {
@@ -806,7 +1138,11 @@ impl KiriApp {
     }
 
     fn process_global_shortcuts(&mut self, ui: &mut egui::Ui) {
-        if self.settings_window.is_recording_shortcut() || self.command_palette.open {
+        if self.settings_window.is_recording_shortcut()
+            || self.command_palette.open
+            || self.new_project_dialog.open
+            || self.file_picker_rx.is_some()
+        {
             return;
         }
         let bindings: Vec<(String, kiri_engine::KeyBinding)> =
@@ -825,17 +1161,62 @@ impl KiriApp {
     }
 }
 
+fn suggested_project_filename(project_name: &str) -> String {
+    let sanitized: String = project_name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_end_matches([' ', '.']);
+    let stem = if trimmed.is_empty() {
+        "Untitled Project"
+    } else {
+        trimmed
+    };
+    if stem.to_ascii_lowercase().ends_with(".kiri") {
+        stem.to_owned()
+    } else {
+        format!("{stem}.kiri")
+    }
+}
+
+fn ensure_kiri_extension(path: PathBuf) -> PathBuf {
+    let has_kiri = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("kiri"));
+    if has_kiri {
+        return path;
+    }
+    let mut os = path.into_os_string();
+    os.push(".kiri");
+    PathBuf::from(os)
+}
+
 impl eframe::App for KiriApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.sync_system_theme_if_needed(ui.ctx());
+        self.poll_file_picker();
+        let _ = self.engine.tick_autosave(now_epoch_ms());
+
+        if ui.input(|i| i.viewport().close_requested()) {
+            self.engine.mark_clean_close();
+        }
+
         self.process_global_shortcuts(ui);
 
-        // Order matters: top bars first, then central workspace dock tree fills remaining space.
         self.draw_menu_bar(ui);
         self.draw_warning_bar(ui);
         self.draw_workspace(ui);
-        // Draw topmost overlays before Settings so Escape closes only one surface at a time.
         self.draw_command_palette(ui);
+        self.draw_project_dialogs(ui);
         self.draw_about_window(ui);
         self.draw_settings_window(ui);
     }
@@ -846,6 +1227,23 @@ impl eframe::App for KiriApp {
 mod tests {
     use super::*;
     use eframe::App;
+
+    #[test]
+    fn suggested_filename_and_extension_helpers_sanitize_safely() {
+        assert_eq!(
+            suggested_project_filename("My:Cut/2026?"),
+            "My_Cut_2026_.kiri"
+        );
+        assert_eq!(suggested_project_filename("   "), "Untitled Project.kiri");
+        assert_eq!(
+            ensure_kiri_extension(PathBuf::from("C:/videos/demo")),
+            PathBuf::from("C:/videos/demo.kiri")
+        );
+        assert_eq!(
+            ensure_kiri_extension(PathBuf::from("C:/videos/demo.kiri")),
+            PathBuf::from("C:/videos/demo.kiri")
+        );
+    }
 
     #[test]
     fn about_dialog_reads_metadata_via_engine_command() {
@@ -910,6 +1308,11 @@ mod tests {
         let app = KiriApp::new(&ctx, Engine::new());
         let reg = app.engine().registry();
         for id in [
+            "ui.new_project",
+            "ui.open_project",
+            "ui.save_project",
+            "ui.save_as",
+            "project.close",
             "ui.settings",
             "app.quit",
             "project.undo",
@@ -937,18 +1340,12 @@ mod tests {
     }
 
     #[test]
-    fn renders_cleanly_at_1366x768_and_minimum_size_with_all_overlays() {
+    fn renders_welcome_and_workspace_cleanly_at_1366x768_and_min_size() {
         let ctx = egui::Context::default();
         let mut app = KiriApp::new(&ctx, Engine::new());
-        let _ = app
-            .engine_mut()
-            .execute("project.new", &json!({ "name": "UI Test" }));
-        let _ = app
-            .engine_mut()
-            .execute("project.rename", &json!({ "name": "UI Edit" }));
-        app.open_settings_category(SettingsCategory::Shortcuts);
-        app.open_command_palette();
-        app.open_about();
+        app.open_settings_category(SettingsCategory::Project);
+        app.dispatch_command(&ctx, "ui.new_project");
+        assert!(app.is_new_project_open());
 
         for [w, h] in [[1366.0, 768.0], [960.0, 540.0]] {
             let input = egui::RawInput {
@@ -962,13 +1359,37 @@ mod tests {
                 app.draw_menu_bar(ui);
                 app.draw_warning_bar(ui);
                 app.draw_workspace(ui);
-                app.draw_command_palette(ui);
+                app.draw_project_dialogs(ui);
                 app.draw_settings_window(ui);
-                app.draw_about_window(ui);
             });
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         }
+
+        let _ = app
+            .engine_mut()
+            .execute("project.new", &json!({ "name": "UI Test" }));
+        let _ = app
+            .engine_mut()
+            .execute("project.rename", &json!({ "name": "UI Edit" }));
+        app.open_command_palette();
+        app.open_about();
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1366.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.draw_menu_bar(ui);
+            app.draw_workspace(ui);
+            app.draw_command_palette(ui);
+            app.draw_about_window(ui);
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
 
         fn assert_app<T: App>() {}
         assert_app::<KiriApp>();

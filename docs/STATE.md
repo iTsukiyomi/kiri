@@ -4,6 +4,32 @@
 - **Step 01: done** — Workspace skeleton and UI shell (`K01.1`-`K01.9`). Approved by user.
 - **Step 02: done** — Settings window and dockable layout (`K02.1`-`K02.4`). Approved by user.
 - **Step 03: done** — Commands, unlimited undo/redo, history panel, command palette, and shortcuts (`K03.1`-`K03.6`). Approved by user.
+- **Step 04: done** — Project model and safety (`K04.1`-`K04.7`). Approved by user.
+
+## Built in Step 04
+- **Core (`kiri-core`):**
+  - `crates/core/src/time.rs`: added `Tick::from_seconds_i64`, pure integer `Tick::to_timecode` (`HH:MM:SS:FF`), `FrameRate::FPS_23_976`, `FrameRate::FPS_50`, and `FrameRate::ALL_PRESETS`.
+  - `crates/core/src/id.rs`: extracted `validate_id_value` + `define_id!` macro; added `SequenceId`, `TrackId`, and `ClipId` alongside `ProjectId`.
+  - `crates/core/src/project.rs`: bumped `PROJECT_SCHEMA_VERSION = 2` (`MIN_PROJECT_SCHEMA_VERSION = 1`). Added `TrackKind` (`video` | `audio`), `Clip`, `Track` (unique clip IDs, non-overlapping interval check, `MAX_CLIPS_PER_TRACK = 100_000`), `Sequence` (default `V1` + `A1`, `MAX_TRACKS_PER_SEQUENCE = 256`), `Project.active_sequence_id` + `sequences` (`MAX_SEQUENCES_PER_PROJECT = 64`), `ProjectSummary` counts (`sequence_count`, `track_count`, `clip_count`), immutable edit helpers (`with_added_sequence`, `with_added_track`, `with_added_clip`, `with_removed_clip`), and `Project::from_json_bytes` with automatic **v1 → v2 migration**.
+  - `crates/core/src/settings.rs`: added `autosave_interval_secs` (default `60`; valid `0` or `10..=3600`), `autosave_versions_to_keep` (default `5`; valid `1..=50`), `recent_projects` (max `10`, deduplicated most-recent-first), validators, and immutable helpers.
+  - `crates/core/src/shortcut.rs`: added `ui.new_project` (`Ctrl+N`), `ui.open_project` (`Ctrl+O`), `ui.save_project` (`Ctrl+S`), and `ui.save_as` (`Ctrl+Shift+S`).
+  - Added `CoreError::InvalidProjectModel`.
+- **Engine (`kiri-engine`):**
+  - `crates/engine/src/recovery.rs`: rolling atomic autosaves (`write_autosave`, `list_autosaves`, pruning newest `keep_count`) and append-only JSONL crash-recovery journal (`append_journal_entry` with `sync_all()`, `read_journal_entries` tolerating torn trailing line, `clear_journal`, `list_recovery_candidates`, 32 MiB cap).
+  - `crates/engine/src/storage.rs`: updated `load_project_file` to preserve `INVALID_PARAMS` on malformed JSON while transparently migrating legacy v1 project files to v2.
+  - `crates/engine/src/commands.rs`, `registry.rs`, `engine.rs`: registered `project.save_as`, `project.close`, `sequence.add`, `track.add`, `clip.add`, `clip.remove`, `recent.list`, `recent.clear`, `autosave.run`, `autosave.list`, `recovery.list`, `recovery.recover`, `recovery.discard`, `ui.new_project`, `ui.open_project`, `ui.save_project`, `ui.save_as`, and `ui.welcome`. Relaxed `project.save` `path` to optional (falls back to active `project_path`), updated `project_summary_schema` with `sequence_count`, `track_count`, and `clip_count`, wired `tracing.workspace = true` (zero new crates) for structured warnings/migration logs, and added `data_dir` + `tick_autosave(now_ms)` + `mark_clean_close()`.
+  - `crates/engine/tests/headless.rs`: added headless tests for sequence/track/clip commands + undo, v1 → v2 migration + recent persistence, and rolling autosave pruning + torn-line journal recovery.
+- **CLI (`apps/kiri-cli`):**
+  - Added `autosave_recovery_and_sequence_clip_work_via_cli` end-to-end test proving unsaved edits survive across separate CLI processes and recover headlessly via `recovery.list` + `recovery.recover`.
+- **UI (`kiri-ui`):**
+  - `crates/ui/src/welcome.rs`: calm studio Welcome screen with optional top crash-recovery banner (`Recover` / `Discard`, singular/plural edit count), left brand & action rail (`New Project`, `Open Project…`, Command Palette hint), and right `Recent projects` pane with `(missing)` status, `Clear` button, hover full-path tooltips, and clipped ellipsis truncation (`LayoutJob` + `TextWrapping::truncate_at_width`).
+  - `crates/ui/src/project_dialogs.rs`: frameless movable always-centered `New Project` dialog (`1080p`/`720p`/`4K`, `24`/`25`/`30`/`60`/`29.97`/`59.94` fps).
+  - Native OS file pickers (`Open Project…`, `Save As…`, and first-time `Save`) via `rfd = "0.16"` (MIT; Windows Explorer `IFileOpenDialog`/`IFileSaveDialog`, Linux `xdg-portal`) in `crates/ui/src/app.rs` running on a background thread under `catch_unwind` with `ctx.request_repaint()` so the UI never blocks. Filters to `*.kiri` and automatically appends `.kiri` when saving without an extension. Added `suggested_project_filename` + `ensure_kiri_extension` unit test.
+  - `crates/ui/src/settings_window.rs`: added incremental **`Project`** sidebar category (`Autosave interval` segmented presets `Off | 30s | 1m | 2m | 5m` + `Versions to keep` slider `1..=50`), wired into draft diffing, search, and `Reset | Apply | Done`.
+  - `crates/ui/src/command_palette.rs`: gated new project-dependent commands (`project.save_as`, `project.close`, `sequence.add`, `track.add`, `clip.add`, `clip.remove`, `autosave.run`, `autosave.list`, `ui.save_project`, `ui.save_as`) behind `has_project`.
+  - `crates/ui/src/app.rs`: shows Welcome screen when no project is open, subtle top-right active project name + dirty dot when open, expanded `File` menu (`New Project…`, `Open Project…`, `Save`, `Save As…`, `Close Project`, `Settings…`, `Quit`) routed through `dispatch_command`, periodic `tick_autosave`, and clean journal clearing on quit/close.
+  - `crates/ui/src/icons.rs`: added `Icon::Plus`, `Icon::Folder`, `Icon::Save`, and `Icon::Restore`.
+- **Docs & rules:** Added [`docs/PROJECT_FORMAT.md`](file:///d:/kiri/docs/PROJECT_FORMAT.md) documenting schema v2, integer tick base, validation bounds, v1 → v2 migration, rolling autosaves, and crash-recovery journals; updated `.agents/rules/03-ui.md` incremental Settings sidebar categories (`Application`, `Project`, `Shortcuts`).
 
 ## Built in Step 03
 - **Core (`kiri-core`):**
@@ -82,6 +108,14 @@
 - **Project rule update:** Updated `AGENTS.md` and `.agents/workflows/step.md` to require user approval before committing each step.
 
 ## Measured numbers (Windows 11 / MSVC, release build)
+- **Step 04:**
+  - `kiri.exe`: `16,564,736` bytes (~15.80 MB, `+676,352` bytes / `+0.65 MB` vs Step 03; includes `rfd 0.16.1` `+43 KB` native file picker delta)
+  - `kiri-cli.exe`: `2,419,200` bytes (~2.31 MB, `+510,976` bytes / `+0.49 MB` vs Step 03; unchanged by `rfd`)
+  - `kiri.exe` settled idle RAM (`t=3s..6s`, Welcome screen): `187.9 MB` -> `187.9 MB` (target `< 250 MB`)
+  - `kiri.exe` settled idle CPU (`t=3s..6s`, 3s window): `0 s` delta
+  - `cargo test`: 87 passed, 0 failed (`kiri`: 1, `kiri-cli`: 3 unit + 8 integration, `kiri-core`: 27, `kiri-engine`: 19, `kiri-render`: 2, `kiri-ui`: 27).
+  - Real kill-and-recover verified live: seeded unsaved edits via `kiri-cli`, launched `kiri.exe` (recovery banner shown with truncated recent paths), hard-killed `kiri.exe` (`Kill()`), relaunched (banner survived), clicked **Recover** live and landed in workspace showing `Recovered Documentary ●`.
+  - Clean exit verified in initial empty Welcome launch (`CloseMainWindow` + `WaitForExit(3000)` -> `True`).
 - **Step 03:**
   - `kiri.exe`: `15,888,384` bytes (~15.15 MB, `+583,168` bytes / `+0.56 MB` vs Step 02; zero new dependencies)
   - `kiri-cli.exe`: `1,908,224` bytes (~1.82 MB, `+265,216` bytes / `+0.25 MB` vs Step 02)
@@ -102,8 +136,10 @@
   - `cargo test`: 36 passed, 0 failed.
 
 ## Known issues & unverified items
-- **Not verified on Linux:** Build, Wayland/X11 window open/close, `$XDG_CONFIG_HOME` config loading, and system theme detection were not executed on Linux.
-- **Not verified visually by hand:** Interactive mouse drag-and-drop docking, divider resizing, dialog header dragging, `ThemeMode::System` live OS theme switching, `960x540` at `200%` UI scale, live key-capture recording via keyboard presses in `Settings -> Shortcuts`, and a populated `History` panel with an open project were verified via automated tests rather than interactive desktop playtesting. Step 03 main workspace (with `Inspector | History` tab island), hover-open `Edit` & `View` menus, `History` empty state, `Command Palette` (Dark), `Settings -> Shortcuts` (Dark), `About Kiri` opened via rebound `Ctrl+K` (Light), and `Settings -> Shortcuts` conflict banner + spine alignment (Light) were visually inspected via real DPI-aware screenshots.
+- **Not verified on Linux:** Build, Wayland/X11 window open/close, `$XDG_CONFIG_HOME` config/autosave/journal loading, and system theme detection were not executed on Linux.
+- **Not verified visually / interactively in Step 04:** Multi-minute real-time autosave timer wait (verified directly via `autosave.run` + headless unit/CLI tests), `Save As…` native Explorer dialog screenshot (uses the same `rfd` worker helper verified with `Open Kiri Project`), `Settings -> Project` in Light polarity (Dark verified; Light `Application` sidebar verified with `Project` listed), and `CloseMainWindow` clean-exit check returning `False` in the synthetic multi-window automation runs (whereas the clean initial launch exited `True` with `INFO kiri: Kiri closed cleanly`).
+- **Verified visually via real DPI-aware screenshots (Step 04):** Empty Welcome (Dark), Welcome with crash-recovery banner + truncated long recent paths + `(missing)` label (Dark & Light), `New Project` dialog (Dark), native Windows Explorer `Open Kiri Project` picker (Dark, `RESPONDING=True`), recovered workspace with `Recovered Documentary ●` dirty indicator (Dark), expanded `File` menu with disabled project-only items on Welcome (Dark), `Settings -> Project` (`Autosave interval` segmented track + `Versions to keep` slider aligned to spine, Dark), and `Settings -> Application` showing 3-category sidebar (Light).
+- **Not verified visually by hand (Steps 02-03):** Interactive mouse drag-and-drop docking, divider resizing, dialog header dragging, `ThemeMode::System` live OS theme switching, `960x540` at `200%` UI scale, live key-capture recording via keyboard presses in `Settings -> Shortcuts`, and a populated `History` panel with an open project were verified via automated tests rather than interactive desktop playtesting.
 - **CLI `batch --settings` partial persistence:** `settings.set` / `layout.set` inside a batch write immediately to `--settings` (unlike `--save` for project files, which writes only if all batch steps succeed).
 - **Windows release stderr:** `apps/kiri` uses `windows_subsystem = "windows"` in release builds, so stderr logs/panics are only visible when launched with redirected stderr or in debug builds.
 - **Minor follow-ups deferred from reviews:** `NEXT_PROJECT_SEQ` starts at `1` per process; `crates/render` uses a 4-byte push loop for empty frames; `Icon::Info`/`Icon::Quit` and Step 01 panel default/min width constants in `theme.rs` are only referenced in tests; `read_capped_bytes` maps `NotFound` to `EngineError::ProjectNotFound` even when called for settings/params files.
@@ -112,6 +148,7 @@
 
 ## Decisions
 - Added `egui_tiles = { version = "0.19", default-features = false }` (only 1 crate added to `Cargo.lock`, `MIT OR Apache-2.0`, `#![forbid(unsafe_code)]`, `+0.63 MB` release binary delta) to provide reliable drag-and-drop docking, tabbing, and resizing for `K02.3`.
+- Added `rfd = "0.16"` (MIT, resolved `0.16.1`, `+43 KB` release delta on Windows; `kiri-cli` unaffected) for native OS Open/Save file pickers (`Open Project…`, `Save As…`, first-time `Save`) running off the UI thread so Kiri never forces manual path entry or freezes during dialog interaction.
 - Stored layout as a framework-independent validated `LayoutNode` tree in `kiri-core` instead of enabling `egui_tiles`'s `serde` feature so `kiri-core`/`kiri-engine`/`kiri-cli` remain completely UI-free and headless.
 - Disabled `egui`'s built-in `zoom_with_keyboard` so `Ctrl+=`/`Ctrl+-`/`Ctrl+0` cannot silently drift from persisted `settings.ui_scale`.
 - Used `eframe`/`egui` `0.38.1` (`wgpu 30.0.2`), which requires `rust-version = "1.95"` and uses `eframe::App::ui`, `egui::Panel`, and `Context::set_style_of` / `set_theme`.

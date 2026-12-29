@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 
 use egui::{Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Stroke, StrokeKind, Vec2};
 use kiri_engine::{
-    AccentColor, CommandDescriptor, DEFAULT_ACCENT_HEX, EditorTheme, MAX_UI_SCALE, MIN_UI_SCALE,
-    Settings, ThemeMode, default_keymap, find_conflicts, resolve_keymap,
+    AccentColor, CommandDescriptor, DEFAULT_ACCENT_HEX, DEFAULT_AUTOSAVE_INTERVAL_SECS,
+    DEFAULT_AUTOSAVE_VERSIONS, EditorTheme, MAX_AUTOSAVE_VERSIONS, MAX_UI_SCALE,
+    MIN_AUTOSAVE_VERSIONS, MIN_UI_SCALE, Settings, ThemeMode, default_keymap, find_conflicts,
+    resolve_keymap,
 };
 
 use crate::icons::{Icon, icon_widget, paint_icon};
@@ -28,18 +30,20 @@ const SETTINGS_SIDEBAR_ROW_HEIGHT: f32 = 32.0;
 pub enum SettingsCategory {
     #[default]
     Application,
+    Project,
     Shortcuts,
 }
 
 impl SettingsCategory {
     /// All currently implemented categories in sidebar order.
-    pub const ALL: [Self; 2] = [Self::Application, Self::Shortcuts];
+    pub const ALL: [Self; 3] = [Self::Application, Self::Project, Self::Shortcuts];
 
     /// Display label in the sidebar.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Application => "Application",
+            Self::Project => "Project",
             Self::Shortcuts => "Shortcuts",
         }
     }
@@ -49,6 +53,7 @@ impl SettingsCategory {
     pub const fn icon(self) -> Icon {
         match self {
             Self::Application => Icon::Settings,
+            Self::Project => Icon::Save,
             Self::Shortcuts => Icon::Keyboard,
         }
     }
@@ -138,6 +143,8 @@ impl SettingsWindowState {
             || self.draft.accent_color != saved.accent_color
             || (self.draft.ui_scale - saved.ui_scale).abs() > 0.001
             || self.draft.shortcuts != saved.shortcuts
+            || self.draft.autosave_interval_secs != saved.autosave_interval_secs
+            || self.draft.autosave_versions_to_keep != saved.autosave_versions_to_keep
     }
 
     /// Returns whether the draft matches factory appearance defaults.
@@ -178,6 +185,18 @@ impl SettingsWindowState {
             && let Ok(val) = serde_json::to_value(&self.draft.shortcuts)
         {
             map.insert("shortcuts".into(), val);
+        }
+        if self.draft.autosave_interval_secs != saved.autosave_interval_secs {
+            map.insert(
+                "autosave_interval_secs".into(),
+                serde_json::json!(self.draft.autosave_interval_secs),
+            );
+        }
+        if self.draft.autosave_versions_to_keep != saved.autosave_versions_to_keep {
+            map.insert(
+                "autosave_versions_to_keep".into(),
+                serde_json::json!(self.draft.autosave_versions_to_keep),
+            );
         }
         if map.is_empty() {
             None
@@ -352,6 +371,9 @@ pub fn draw_settings_window(
                     match state.active_category {
                         SettingsCategory::Application => {
                             draw_application_pane(ui, state, tokens, &mut actions);
+                        }
+                        SettingsCategory::Project => {
+                            draw_project_pane(ui, state, tokens);
                         }
                         SettingsCategory::Shortcuts => {
                             draw_shortcuts_pane(ui, state, commands, tokens);
@@ -1500,6 +1522,150 @@ fn draw_scale_row(
     ui.add_space(SPACE_1_5);
 }
 
+fn draw_project_pane(ui: &mut egui::Ui, state: &mut SettingsWindowState, tokens: &ThemeTokens) {
+    let show_interval = setting_matches_query(
+        &state.search,
+        "Autosave interval",
+        "How often unsaved project edits create a rolling backup.",
+        "autosave backup interval seconds minutes recovery project off",
+    );
+    let show_versions = setting_matches_query(
+        &state.search,
+        "Versions to keep",
+        "Maximum rolling autosave snapshots retained per project.",
+        "autosave versions keep history snapshots limit backup project",
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("kiri_settings_project_scroll")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 6,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if !show_interval && !show_versions {
+                        draw_empty_search(ui, &mut state.search, tokens);
+                        return;
+                    }
+
+                    if show_interval {
+                        ui.add_space(SPACE_2);
+                        ui.horizontal(|ui| {
+                            draw_row_label(
+                                ui,
+                                "Autosave interval",
+                                "How often unsaved edits create a rolling backup.",
+                                tokens,
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    Frame::new()
+                                        .fill(tokens.keycap_bg)
+                                        .stroke(Stroke::new(1.0, tokens.border))
+                                        .corner_radius(CornerRadius::same(RADIUS_MEDIUM))
+                                        .inner_margin(Margin::same(2))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let presets: [(u32, &str); 5] = [
+                                                (300, "5m"),
+                                                (120, "2m"),
+                                                (60, "1m"),
+                                                (30, "30s"),
+                                                (0, "Off"),
+                                            ];
+                                            for (secs, label) in presets {
+                                                let selected =
+                                                    state.draft.autosave_interval_secs == secs;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(FONT_SIZE_SMALL)
+                                                        .color(if selected {
+                                                            tokens.text_primary
+                                                        } else {
+                                                            tokens.text_secondary
+                                                        }),
+                                                )
+                                                .fill(if selected {
+                                                    tokens.control_bg
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .stroke(if selected {
+                                                    Stroke::new(1.0, tokens.border_strong)
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(CornerRadius::same(RADIUS_SMALL));
+                                                if ui.add(btn).clicked() && !selected {
+                                                    state.draft.autosave_interval_secs = secs;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+                        ui.add_space(SPACE_2);
+                        if show_versions {
+                            draw_row_divider(ui, tokens);
+                        }
+                    }
+
+                    if show_versions {
+                        ui.add_space(SPACE_2);
+                        ui.horizontal(|ui| {
+                            draw_row_label(
+                                ui,
+                                "Versions to keep",
+                                "Rolling autosave snapshots retained per project.",
+                                tokens,
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let val_text =
+                                        format!("{}", state.draft.autosave_versions_to_keep);
+                                    let (val_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(36.0, 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let g = ui.painter().layout_no_wrap(
+                                        val_text,
+                                        egui::FontId::monospace(FONT_SIZE_MONOSPACE),
+                                        tokens.text_primary,
+                                    );
+                                    ui.painter().galley_with_override_text_color(
+                                        egui::pos2(
+                                            val_rect.right() - g.size().x,
+                                            val_rect.center().y - g.size().y * 0.5,
+                                        ),
+                                        g,
+                                        tokens.text_primary,
+                                    );
+                                    ui.spacing_mut().slider_width = 148.0;
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut state.draft.autosave_versions_to_keep,
+                                            MIN_AUTOSAVE_VERSIONS..=MAX_AUTOSAVE_VERSIONS,
+                                        )
+                                        .show_value(false),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(SPACE_2);
+                    }
+                });
+        });
+}
+
 fn draw_footer_bar(
     ui: &mut egui::Ui,
     state: &mut SettingsWindowState,
@@ -1513,6 +1679,10 @@ fn draw_footer_bar(
     let can_reset = match state.active_category {
         SettingsCategory::Application => {
             !state.is_default_appearance() || state.hex_error.is_some()
+        }
+        SettingsCategory::Project => {
+            state.draft.autosave_interval_secs != DEFAULT_AUTOSAVE_INTERVAL_SECS
+                || state.draft.autosave_versions_to_keep != DEFAULT_AUTOSAVE_VERSIONS
         }
         SettingsCategory::Shortcuts => !state.draft.shortcuts.is_empty(),
     };
@@ -1550,6 +1720,9 @@ fn draw_footer_bar(
                 SettingsCategory::Application => {
                     "Preview default appearance (click Apply or Done to save)"
                 }
+                SettingsCategory::Project => {
+                    "Preview default autosave settings (click Apply or Done to save)"
+                }
                 SettingsCategory::Shortcuts => {
                     "Preview default shortcuts (click Apply or Done to save)"
                 }
@@ -1573,6 +1746,10 @@ fn draw_footer_bar(
                         state.hex_input = defaults.accent_color.as_str().to_owned();
                         state.hex_error = None;
                         actions.preview_changed = true;
+                    }
+                    SettingsCategory::Project => {
+                        state.draft.autosave_interval_secs = DEFAULT_AUTOSAVE_INTERVAL_SECS;
+                        state.draft.autosave_versions_to_keep = DEFAULT_AUTOSAVE_VERSIONS;
                     }
                     SettingsCategory::Shortcuts => {
                         state.draft.shortcuts.clear();

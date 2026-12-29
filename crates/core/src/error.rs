@@ -52,4 +52,8 @@ pub enum CoreError {
     /// A keyboard shortcut string or override map failed validation.
     #[error("invalid shortcut: {0}")]
     InvalidShortcut(String),
+
+    /// A sequence, track, or clip violated model invariants.
+    #[error("invalid project model: {0}")]
+    InvalidProjectModel(String),
 }

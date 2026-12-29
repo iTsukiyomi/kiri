@@ -8,9 +8,11 @@ pub mod command_palette;
 pub mod dock;
 pub mod history_panel;
 pub mod icons;
+pub mod project_dialogs;
 pub mod settings_window;
 pub mod shortcuts;
 pub mod theme;
+pub mod welcome;
 
 pub use app::KiriApp;
 pub use icons::{Icon, paint_icon};

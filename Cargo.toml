@@ -38,6 +38,8 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu", "defa
 egui = "0.38"
 # K02.3: MIT/Apache-2.0, #![forbid(unsafe_code)] dockable/resizable panel tree.
 egui_tiles = { version = "0.19", default-features = false }
+# K04.3: MIT, native OS Open/Save file pickers (Windows Explorer, Linux xdg-portal).
+rfd = "0.16"
 
 kiri-core = { path = "crates/core" }
 kiri-render = { path = "crates/render" }

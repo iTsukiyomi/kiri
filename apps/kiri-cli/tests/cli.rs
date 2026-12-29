@@ -325,3 +325,88 @@ fn history_and_shortcuts_commands_work_headlessly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn autosave_recovery_and_sequence_clip_work_via_cli() {
+    let dir = temp_dir("step04-cli");
+    let settings_path = dir.join("settings.json");
+    let settings_arg = settings_path.to_str().unwrap();
+
+    // Create project + add edit + autosave WITHOUT saving project file.
+    let batch = serde_json::json!([
+        { "command": "project.new", "params": { "name": "Crash Test" } },
+        { "command": "project.rename", "params": { "name": "Before Kill" } },
+        { "command": "clip.add", "params": {
+            "track_id": "seq-1-v1",
+            "name": "Clip A",
+            "source_id": "media-1",
+            "start_ticks": 0,
+            "duration_ticks": 254_016_000_000_i64
+        }},
+        { "command": "autosave.run" }
+    ]);
+    let batch_file = dir.join("edit.json");
+    fs::write(&batch_file, batch.to_string()).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "batch",
+            batch_file.to_str().unwrap(),
+            "--settings",
+            settings_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let batch_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let project_id = batch_json["results"][0]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A brand-new CLI process discovers and recovers the unsaved journal.
+    let list = Command::new(cli_bin())
+        .args(["run", "recovery.list", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let candidates = list_json["data"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["project_id"], project_id);
+
+    let saved_path = dir.join("recovered.kiri");
+    let recover = Command::new(cli_bin())
+        .args([
+            "run",
+            "recovery.recover",
+            "--settings",
+            settings_arg,
+            "--params",
+            &serde_json::json!({ "project_id": project_id }).to_string(),
+            "--save",
+            saved_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(recover.status.code(), Some(0));
+    let rec_json: Value = serde_json::from_slice(&recover.stdout).unwrap();
+    assert_eq!(rec_json["data"]["project"]["name"], "Before Kill");
+    assert_eq!(rec_json["data"]["project"]["clip_count"], 1);
+    assert!(saved_path.exists());
+
+    // Journal was cleared by save, so recovery.list is now empty.
+    let after = Command::new(cli_bin())
+        .args(["run", "recovery.list", "--settings", settings_arg])
+        .output()
+        .unwrap();
+    let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert!(
+        after_json["data"]["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

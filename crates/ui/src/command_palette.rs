@@ -117,7 +117,10 @@ pub fn build_palette_items(
             let enabled = match cmd.id.as_str() {
                 "project.undo" => has_project && can_undo,
                 "project.redo" => has_project && can_redo,
-                "project.info" | "project.rename" | "project.save" | "frame.render" => has_project,
+                "project.info" | "project.rename" | "project.save" | "project.save_as"
+                | "project.close" | "sequence.add" | "track.add" | "clip.add" | "clip.remove"
+                | "autosave.run" | "autosave.list" | "frame.render" | "ui.save_project"
+                | "ui.save_as" => has_project,
                 _ => true,
             };
             let shortcut = keymap.get(&cmd.id).map(|b| format_binding(ctx, b));

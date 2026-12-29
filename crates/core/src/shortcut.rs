@@ -270,13 +270,17 @@ pub fn normalize_key_name(raw: &str) -> Option<&'static str> {
 /// Kiri's own original default keymap for currently implemented commands.
 #[must_use]
 pub fn default_keymap() -> BTreeMap<String, KeyBinding> {
-    let entries: [(&str, bool, bool, bool, &str); 7] = [
+    let entries: [(&str, bool, bool, bool, &str); 11] = [
         ("app.quit", true, false, false, "Q"),
         ("layout.reset", true, false, true, "0"),
         ("project.redo", true, false, true, "Z"),
         ("project.undo", true, false, false, "Z"),
         ("ui.about", false, false, false, "F1"),
         ("ui.command_palette", true, false, false, "K"),
+        ("ui.new_project", true, false, false, "N"),
+        ("ui.open_project", true, false, false, "O"),
+        ("ui.save_as", true, false, true, "S"),
+        ("ui.save_project", true, false, false, "S"),
         ("ui.settings", true, false, false, ","),
     ];
     let mut map = BTreeMap::new();

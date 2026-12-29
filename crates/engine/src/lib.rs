@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod engine;
 pub mod error;
+pub mod recovery;
 pub mod registry;
 pub mod settings_storage;
 pub mod storage;
@@ -16,13 +17,22 @@ pub use engine::{
 };
 pub use error::EngineError;
 pub use kiri_core::{
-    AccentColor, BatchResponse, BatchStep, BatchStepResult, CommandDescriptor, CommandError,
-    CommandResponse, CommandScope, DEFAULT_ACCENT_HEX, DEFAULT_UI_SCALE, EditorTheme, ErrorCode,
-    FrameRate, HistoryEntry, HistorySnapshot, KeyBinding, LayoutAxis, LayoutNode,
-    MAX_COMMAND_ID_LEN, MAX_SHORTCUT_OVERRIDES, MAX_SHORTCUT_STRING_LEN, MAX_UI_SCALE,
-    MIN_UI_SCALE, PanelId, ProjectSummary, SETTINGS_SCHEMA_VERSION, Settings, ShortcutConflict,
-    ThemeMode, Tick, default_keymap, find_conflicts, normalize_key_name, resolve_keymap,
+    AccentColor, BatchResponse, BatchStep, BatchStepResult, Clip, ClipId, CommandDescriptor,
+    CommandError, CommandResponse, CommandScope, DEFAULT_ACCENT_HEX,
+    DEFAULT_AUTOSAVE_INTERVAL_SECS, DEFAULT_AUTOSAVE_VERSIONS, DEFAULT_UI_SCALE, EditorTheme,
+    ErrorCode, FrameRate, HistoryEntry, HistorySnapshot, KeyBinding, LayoutAxis, LayoutNode,
+    MAX_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_VERSIONS, MAX_COMMAND_ID_LEN, MAX_RECENT_PROJECTS,
+    MAX_SHORTCUT_OVERRIDES, MAX_SHORTCUT_STRING_LEN, MAX_UI_SCALE, MIN_AUTOSAVE_INTERVAL_SECS,
+    MIN_AUTOSAVE_VERSIONS, MIN_PROJECT_SCHEMA_VERSION, MIN_UI_SCALE, PROJECT_SCHEMA_VERSION,
+    PanelId, ProjectSummary, SETTINGS_SCHEMA_VERSION, Sequence, SequenceId, Settings,
+    ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind, default_keymap, find_conflicts,
+    normalize_key_name, resolve_keymap, validate_autosave_interval, validate_autosave_versions,
     validate_shortcut_overrides,
+};
+pub use recovery::{
+    AUTOSAVE_DIR_NAME, AutosaveVersion, JOURNAL_DIR_NAME, JournalEntry, MAX_JOURNAL_FILE_BYTES,
+    RecoveryCandidate, append_journal_entry, autosave_dir, clear_journal, journal_file_path,
+    list_autosaves, list_recovery_candidates, now_epoch_ms, read_journal_entries, write_autosave,
 };
 pub use registry::{CommandHandler, CommandRegistry, RegisteredCommand};
 pub use settings_storage::{

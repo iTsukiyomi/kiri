@@ -64,6 +64,44 @@ impl Tick {
             .ok_or(CoreError::TimeOverflow)
     }
 
+    /// Converts whole seconds into exact ticks using checked arithmetic.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TimeOverflow`] on overflow.
+    pub fn from_seconds_i64(seconds: i64) -> Result<Self, CoreError> {
+        seconds
+            .checked_mul(TICKS_PER_SECOND)
+            .map(Self)
+            .ok_or(CoreError::TimeOverflow)
+    }
+
+    /// Formats a non-negative tick position as `HH:MM:SS:FF` integer timecode at `rate`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the tick is negative, `rate` is invalid, or arithmetic overflows.
+    pub fn to_timecode(self, rate: FrameRate) -> Result<String, CoreError> {
+        if self.0 < 0 {
+            return Err(CoreError::NegativeTick(self.0));
+        }
+        let rate = rate.validate()?;
+        let total_frames = self.to_frame_floor(rate)?;
+        let nominal_fps = i64::from(rate.num())
+            .checked_add(i64::from(rate.den()) / 2)
+            .and_then(|v| v.checked_div(i64::from(rate.den())))
+            .filter(|v| *v > 0)
+            .ok_or(CoreError::InvalidFrameRate {
+                num: rate.num(),
+                den: rate.den(),
+            })?;
+        let frames = total_frames % nominal_fps;
+        let total_seconds = total_frames / nominal_fps;
+        let seconds = total_seconds % 60;
+        let total_minutes = total_seconds / 60;
+        let minutes = total_minutes % 60;
+        let hours = total_minutes / 60;
+        Ok(format!("{hours:02}:{minutes:02}:{seconds:02}:{frames:02}"))
+    }
+
     /// Converts a frame index at `rate` into ticks using checked 128-bit arithmetic.
     ///
     /// # Errors
@@ -139,24 +177,41 @@ impl TryFrom<RawFrameRate> for FrameRate {
 }
 
 impl FrameRate {
+    /// 23.976 fps (24000/1001).
+    pub const FPS_23_976: Self = Self {
+        num: 24_000,
+        den: 1_001,
+    };
     /// 24 fps.
     pub const FPS_24: Self = Self { num: 24, den: 1 };
     /// 25 fps.
     pub const FPS_25: Self = Self { num: 25, den: 1 };
-    /// 30 fps.
-    pub const FPS_30: Self = Self { num: 30, den: 1 };
-    /// 60 fps.
-    pub const FPS_60: Self = Self { num: 60, den: 1 };
     /// 29.97 fps (30000/1001).
     pub const FPS_29_97: Self = Self {
         num: 30_000,
         den: 1_001,
     };
+    /// 30 fps.
+    pub const FPS_30: Self = Self { num: 30, den: 1 };
+    /// 50 fps.
+    pub const FPS_50: Self = Self { num: 50, den: 1 };
     /// 59.94 fps (60000/1001).
     pub const FPS_59_94: Self = Self {
         num: 60_000,
         den: 1_001,
     };
+    /// 60 fps.
+    pub const FPS_60: Self = Self { num: 60, den: 1 };
+
+    /// Common rational frame rate presets in display order.
+    pub const ALL_PRESETS: [Self; 6] = [
+        Self::FPS_24,
+        Self::FPS_25,
+        Self::FPS_30,
+        Self::FPS_60,
+        Self::FPS_29_97,
+        Self::FPS_59_94,
+    ];
 
     /// Validates and constructs a rational frame rate.
     ///
@@ -270,6 +325,23 @@ mod tests {
         assert!(matches!(
             min.checked_sub(Tick::from_raw(1)),
             Err(CoreError::TimeOverflow)
+        ));
+    }
+
+    #[test]
+    fn formats_integer_timecode_and_checks_negative() {
+        let t = Tick::from_frames(30 * 65 + 12, FrameRate::FPS_30).unwrap();
+        assert_eq!(t.to_timecode(FrameRate::FPS_30).unwrap(), "00:01:05:12");
+        assert_eq!(
+            Tick::from_seconds_i64(2)
+                .unwrap()
+                .to_timecode(FrameRate::FPS_24)
+                .unwrap(),
+            "00:00:02:00"
+        );
+        assert!(matches!(
+            Tick::from_raw(-1).to_timecode(FrameRate::FPS_30),
+            Err(CoreError::NegativeTick(-1))
         ));
     }
 }

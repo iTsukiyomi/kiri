@@ -1,13 +1,18 @@
-//! Non-destructive Kiri project model.
+//! Non-destructive Kiri project model: project, sequences, tracks, clips, and schema migrations.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::id::ProjectId;
-use crate::time::FrameRate;
+use crate::id::{ClipId, ProjectId, SequenceId, TrackId};
+use crate::time::{FrameRate, Tick};
 
 /// Current serialized project schema version.
-pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+
+/// Minimum legacy project schema version supported for automatic migration.
+pub const MIN_PROJECT_SCHEMA_VERSION: u32 = 1;
 
 /// Default project width in pixels.
 pub const DEFAULT_WIDTH: u32 = 1920;
@@ -18,30 +23,309 @@ pub const DEFAULT_HEIGHT: u32 = 1080;
 /// Maximum supported frame dimension in either axis.
 pub const MAX_DIMENSION: u32 = 16_384;
 
-/// Maximum allowed project name length in UTF-8 bytes.
+/// Maximum allowed display name length in UTF-8 bytes.
 pub const MAX_PROJECT_NAME_LEN: usize = 128;
 
-/// Immutable-friendly Kiri project model.
+/// Maximum allowed source reference string length in UTF-8 bytes.
+pub const MAX_SOURCE_ID_LEN: usize = 512;
+
+/// Maximum allowed sequences per project.
+pub const MAX_SEQUENCES_PER_PROJECT: usize = 64;
+
+/// Maximum allowed tracks per sequence.
+pub const MAX_TRACKS_PER_SEQUENCE: usize = 256;
+
+/// Maximum allowed clips per track.
+pub const MAX_CLIPS_PER_TRACK: usize = 100_000;
+
+/// Track media kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+/// Non-destructive reference to a segment placed on a timeline track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: ClipId,
+    pub name: String,
+    pub source_id: String,
+    pub start: Tick,
+    pub duration: Tick,
+    pub source_in: Tick,
+}
+
+impl Clip {
+    /// Creates and validates a timeline clip.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if name, source reference, or tick bounds are invalid.
+    pub fn new(
+        id: ClipId,
+        name: &str,
+        source_id: &str,
+        start: Tick,
+        duration: Tick,
+        source_in: Tick,
+    ) -> Result<Self, CoreError> {
+        let clip = Self {
+            id,
+            name: validate_name(name, "clip")?,
+            source_id: validate_source_id(source_id)?,
+            start,
+            duration,
+            source_in,
+        };
+        clip.validate()?;
+        Ok(clip)
+    }
+
+    /// Computes the exclusive timeline end tick using checked arithmetic.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TimeOverflow`] if `start + duration` overflows `i64`.
+    pub fn end(&self) -> Result<Tick, CoreError> {
+        self.start.checked_add(self.duration)
+    }
+
+    /// Validates clip invariants.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on invalid ID, name, source, negative ticks, or zero duration.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        ClipId::parse(self.id.as_str())?;
+        let _ = validate_name(&self.name, "clip")?;
+        let _ = validate_source_id(&self.source_id)?;
+        if self.start.is_negative() {
+            return Err(CoreError::NegativeTick(self.start.raw()));
+        }
+        if self.duration.raw() <= 0 {
+            return Err(CoreError::InvalidProjectModel(
+                "clip duration must be greater than zero ticks".into(),
+            ));
+        }
+        if self.source_in.is_negative() {
+            return Err(CoreError::NegativeTick(self.source_in.raw()));
+        }
+        let _ = self.end()?;
+        Ok(())
+    }
+}
+
+/// Ordered non-overlapping collection of clips sharing one media kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub name: String,
+    pub kind: TrackKind,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+}
+
+impl Track {
+    /// Creates an empty validated track.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the track name or ID is invalid.
+    pub fn new(id: TrackId, name: &str, kind: TrackKind) -> Result<Self, CoreError> {
+        let track = Self {
+            id,
+            name: validate_name(name, "track")?,
+            kind,
+            muted: false,
+            locked: false,
+            clips: Vec::new(),
+        };
+        track.validate()?;
+        Ok(track)
+    }
+
+    /// Validates track bounds, unique clip IDs, and non-overlapping clip intervals.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if any invariant is violated.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        TrackId::parse(self.id.as_str())?;
+        let _ = validate_name(&self.name, "track")?;
+        if self.clips.len() > MAX_CLIPS_PER_TRACK {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "track '{}' exceeds max of {MAX_CLIPS_PER_TRACK} clips",
+                self.name
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        let mut intervals: Vec<(Tick, Tick, &str)> = Vec::with_capacity(self.clips.len());
+        for clip in &self.clips {
+            clip.validate()?;
+            if !seen.insert(clip.id.as_str()) {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "duplicate clip id '{}' on track '{}'",
+                    clip.id, self.name
+                )));
+            }
+            intervals.push((clip.start, clip.end()?, clip.id.as_str()));
+        }
+        intervals.sort_by_key(|(start, end, _)| (*start, *end));
+        for pair in intervals.windows(2) {
+            let prev = pair[0];
+            let next = pair[1];
+            if next.0 < prev.1 {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "clip '{}' overlaps '{}' on track '{}'",
+                    next.2, prev.2, self.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the track's total duration (latest clip end tick, or `0`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TimeOverflow`] if any clip end overflows.
+    pub fn duration(&self) -> Result<Tick, CoreError> {
+        let mut max_end = Tick::ZERO;
+        for clip in &self.clips {
+            let end = clip.end()?;
+            if end > max_end {
+                max_end = end;
+            }
+        }
+        Ok(max_end)
+    }
+}
+
+/// Independent editable timeline sequence within a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sequence {
+    pub id: SequenceId,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: FrameRate,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+}
+
+impl Sequence {
+    /// Creates a new sequence containing one default video track (`V1`) and one audio track (`A1`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if name, dimensions, or frame rate are invalid.
+    pub fn new(
+        id: SequenceId,
+        name: &str,
+        width: u32,
+        height: u32,
+        frame_rate: FrameRate,
+    ) -> Result<Self, CoreError> {
+        let video_id = TrackId::parse(format!("{}-v1", id.as_str()))?;
+        let audio_id = TrackId::parse(format!("{}-a1", id.as_str()))?;
+        let seq = Self {
+            id,
+            name: validate_name(name, "sequence")?,
+            width,
+            height,
+            frame_rate,
+            tracks: vec![
+                Track::new(video_id, "V1", TrackKind::Video)?,
+                Track::new(audio_id, "A1", TrackKind::Audio)?,
+            ],
+        };
+        seq.validate()?;
+        Ok(seq)
+    }
+
+    /// Validates sequence settings, unique track IDs, and all nested tracks/clips.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if any invariant is violated.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        SequenceId::parse(self.id.as_str())?;
+        let _ = validate_name(&self.name, "sequence")?;
+        validate_dimensions(self.width, self.height)?;
+        self.frame_rate.validate()?;
+        if self.tracks.len() > MAX_TRACKS_PER_SEQUENCE {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "sequence '{}' exceeds max of {MAX_TRACKS_PER_SEQUENCE} tracks",
+                self.name
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for track in &self.tracks {
+            track.validate()?;
+            if !seen.insert(track.id.as_str()) {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "duplicate track id '{}' in sequence '{}'",
+                    track.id, self.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the total duration across all tracks in this sequence.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TimeOverflow`] if any clip end overflows.
+    pub fn duration(&self) -> Result<Tick, CoreError> {
+        let mut max_end = Tick::ZERO;
+        for track in &self.tracks {
+            let d = track.duration()?;
+            if d > max_end {
+                max_end = d;
+            }
+        }
+        Ok(max_end)
+    }
+}
+
+/// Immutable-friendly Kiri project model (schema v2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
-    /// Schema version for forward-compatible loading.
+    /// Schema version for forward-compatible loading and migrations.
     pub schema_version: u32,
     /// Stable project identifier.
     pub id: ProjectId,
     /// Display name of the project.
     pub name: String,
-    /// Sequence width in pixels.
+    /// Primary sequence width in pixels (kept synced with active sequence).
     pub width: u32,
-    /// Sequence height in pixels.
+    /// Primary sequence height in pixels (kept synced with active sequence).
     pub height: u32,
-    /// Sequence frame rate (rational).
+    /// Primary sequence frame rate (rational, kept synced with active sequence).
     pub frame_rate: FrameRate,
     /// Monotonically increasing edit revision counter.
     pub revision: u64,
+    /// Active sequence identifier, if the project contains sequences.
+    #[serde(default)]
+    pub active_sequence_id: Option<SequenceId>,
+    /// Sequences belonging to this project.
+    #[serde(default)]
+    pub sequences: Vec<Sequence>,
+}
+
+/// Legacy v1 project format from Steps 01-03, migrated transparently to v2 on load.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectV1 {
+    schema_version: u32,
+    id: ProjectId,
+    name: String,
+    width: u32,
+    height: u32,
+    frame_rate: FrameRate,
+    revision: u64,
 }
 
 impl Project {
-    /// Creates a new validated empty project.
+    /// Creates a new validated project containing one default sequence (`Main Sequence`, `V1` + `A1`).
     ///
     /// # Errors
     /// Returns [`CoreError`] if the name, dimensions, or frame rate are invalid.
@@ -52,44 +336,120 @@ impl Project {
         height: u32,
         frame_rate: FrameRate,
     ) -> Result<Self, CoreError> {
+        let seq_id = SequenceId::parse("seq-1")?;
+        let main_seq = Sequence::new(seq_id.clone(), "Main Sequence", width, height, frame_rate)?;
         let project = Self {
             schema_version: PROJECT_SCHEMA_VERSION,
             id,
-            name: validate_name(name)?,
+            name: validate_name(name, "project")?,
             width,
             height,
             frame_rate,
             revision: 0,
+            active_sequence_id: Some(seq_id),
+            sequences: vec![main_seq],
         };
         project.validate()?;
         Ok(project)
     }
 
-    /// Validates all invariants on a project (including data loaded from disk).
+    /// Parses a versioned project JSON payload, automatically migrating supported legacy schemas.
+    ///
+    /// Returns `(project, migrated_from_version)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on invalid JSON, unsupported schema version, or failed invariants.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<(Self, Option<u32>), CoreError> {
+        #[derive(Deserialize)]
+        struct VersionProbe {
+            schema_version: u32,
+        }
+        let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
+            CoreError::InvalidProjectModel(format!("invalid project JSON: {err}"))
+        })?;
+
+        match probe.schema_version {
+            1 => {
+                let v1: ProjectV1 = serde_json::from_slice(bytes).map_err(|err| {
+                    CoreError::InvalidProjectModel(format!("invalid v1 project JSON: {err}"))
+                })?;
+                let seq_id = SequenceId::parse("seq-1")?;
+                let main_seq = Sequence::new(
+                    seq_id.clone(),
+                    "Main Sequence",
+                    v1.width,
+                    v1.height,
+                    v1.frame_rate,
+                )?;
+                let migrated = Self {
+                    schema_version: PROJECT_SCHEMA_VERSION,
+                    id: v1.id,
+                    name: v1.name,
+                    width: v1.width,
+                    height: v1.height,
+                    frame_rate: v1.frame_rate,
+                    revision: v1.revision,
+                    active_sequence_id: Some(seq_id),
+                    sequences: vec![main_seq],
+                };
+                migrated.validate()?;
+                Ok((migrated, Some(v1.schema_version)))
+            }
+            PROJECT_SCHEMA_VERSION => {
+                let project: Self = serde_json::from_slice(bytes).map_err(|err| {
+                    CoreError::InvalidProjectModel(format!("invalid v2 project JSON: {err}"))
+                })?;
+                project.validate()?;
+                Ok((project, None))
+            }
+            other => Err(CoreError::UnsupportedSchemaVersion {
+                found: other,
+                supported: PROJECT_SCHEMA_VERSION,
+            }),
+        }
+    }
+
+    /// Validates all invariants on a project (including sequences, tracks, and clips).
     ///
     /// # Errors
     /// Returns [`CoreError`] if any field violates safety or model invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.schema_version == 0 || self.schema_version > PROJECT_SCHEMA_VERSION {
+        if self.schema_version < MIN_PROJECT_SCHEMA_VERSION
+            || self.schema_version > PROJECT_SCHEMA_VERSION
+        {
             return Err(CoreError::UnsupportedSchemaVersion {
                 found: self.schema_version,
                 supported: PROJECT_SCHEMA_VERSION,
             });
         }
         ProjectId::parse(self.id.as_str())?;
-        let _ = validate_name(&self.name)?;
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_DIMENSION
-            || self.height > MAX_DIMENSION
-        {
-            return Err(CoreError::InvalidDimensions {
-                width: self.width,
-                height: self.height,
-                max: MAX_DIMENSION,
-            });
-        }
+        let _ = validate_name(&self.name, "project")?;
+        validate_dimensions(self.width, self.height)?;
         self.frame_rate.validate()?;
+
+        if self.sequences.len() > MAX_SEQUENCES_PER_PROJECT {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "project exceeds max of {MAX_SEQUENCES_PER_PROJECT} sequences"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for seq in &self.sequences {
+            seq.validate()?;
+            if !seen.insert(seq.id.as_str()) {
+                return Err(CoreError::InvalidProjectModel(format!(
+                    "duplicate sequence id '{}'",
+                    seq.id
+                )));
+            }
+        }
+        if let Some(active) = &self.active_sequence_id
+            && !seen.contains(active.as_str())
+        {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "active sequence id '{}' does not exist",
+                active
+            )));
+        }
         Ok(())
     }
 
@@ -98,20 +458,171 @@ impl Project {
     /// # Errors
     /// Returns [`CoreError::InvalidProjectName`] or [`CoreError::RevisionOverflow`].
     pub fn with_name(&self, name: &str) -> Result<Self, CoreError> {
-        let validated = validate_name(name)?;
+        let validated = validate_name(name, "project")?;
         let next_revision = self
             .revision
             .checked_add(1)
             .ok_or(CoreError::RevisionOverflow)?;
-        Ok(Self {
-            schema_version: self.schema_version,
-            id: self.id.clone(),
-            name: validated,
-            width: self.width,
-            height: self.height,
-            frame_rate: self.frame_rate,
-            revision: next_revision,
-        })
+        let mut next = self.clone();
+        next.name = validated;
+        next.revision = next_revision;
+        Ok(next)
+    }
+
+    /// Returns a new copy with `sequence` appended and revision incremented.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if validation or revision increment fails.
+    pub fn with_added_sequence(&self, sequence: Sequence) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        if next.active_sequence_id.is_none() {
+            next.active_sequence_id = Some(sequence.id.clone());
+            next.width = sequence.width;
+            next.height = sequence.height;
+            next.frame_rate = sequence.frame_rate;
+        }
+        next.sequences.push(sequence);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with `track` appended to `sequence_id` (or active sequence).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the sequence is missing, validation fails, or revision overflows.
+    pub fn with_added_track(
+        &self,
+        sequence_id: Option<&SequenceId>,
+        track: Track,
+    ) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        let target_id = sequence_id
+            .cloned()
+            .or_else(|| next.active_sequence_id.clone())
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel("project has no active sequence".into())
+            })?;
+        let seq = next
+            .sequences
+            .iter_mut()
+            .find(|s| s.id == target_id)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("sequence '{target_id}' not found"))
+            })?;
+        seq.tracks.push(track);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with `clip` inserted into `(sequence_id, track_id)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if target is missing, clips overlap, or revision overflows.
+    pub fn with_added_clip(
+        &self,
+        sequence_id: Option<&SequenceId>,
+        track_id: &TrackId,
+        clip: Clip,
+    ) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        let target_seq = sequence_id
+            .cloned()
+            .or_else(|| next.active_sequence_id.clone())
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel("project has no active sequence".into())
+            })?;
+        let seq = next
+            .sequences
+            .iter_mut()
+            .find(|s| s.id == target_seq)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("sequence '{target_seq}' not found"))
+            })?;
+        let track = seq
+            .tracks
+            .iter_mut()
+            .find(|t| &t.id == track_id)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("track '{track_id}' not found"))
+            })?;
+        track.clips.push(clip);
+        track.clips.sort_by_key(|c| c.start);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a new copy with `clip_id` removed from `(sequence_id, track_id)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if target sequence, track, or clip is missing.
+    pub fn with_removed_clip(
+        &self,
+        sequence_id: Option<&SequenceId>,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+    ) -> Result<Self, CoreError> {
+        let mut next = self.clone();
+        let target_seq = sequence_id
+            .cloned()
+            .or_else(|| next.active_sequence_id.clone())
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel("project has no active sequence".into())
+            })?;
+        let seq = next
+            .sequences
+            .iter_mut()
+            .find(|s| s.id == target_seq)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("sequence '{target_seq}' not found"))
+            })?;
+        let track = seq
+            .tracks
+            .iter_mut()
+            .find(|t| &t.id == track_id)
+            .ok_or_else(|| {
+                CoreError::InvalidProjectModel(format!("track '{track_id}' not found"))
+            })?;
+        let before_len = track.clips.len();
+        track.clips.retain(|c| &c.id != clip_id);
+        if track.clips.len() == before_len {
+            return Err(CoreError::InvalidProjectModel(format!(
+                "clip '{clip_id}' not found on track '{track_id}'"
+            )));
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(CoreError::RevisionOverflow)?;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Total number of tracks across all sequences.
+    #[must_use]
+    pub fn track_count(&self) -> usize {
+        self.sequences.iter().map(|s| s.tracks.len()).sum()
+    }
+
+    /// Total number of clips across all sequences and tracks.
+    #[must_use]
+    pub fn clip_count(&self) -> usize {
+        self.sequences
+            .iter()
+            .flat_map(|s| &s.tracks)
+            .map(|t| t.clips.len())
+            .sum()
     }
 
     /// Builds a lightweight JSON-friendly summary of the project.
@@ -125,6 +636,9 @@ impl Project {
             height: self.height,
             frame_rate: self.frame_rate,
             revision: self.revision,
+            sequence_count: self.sequences.len(),
+            track_count: self.track_count(),
+            clip_count: self.clip_count(),
             can_undo,
             can_redo,
         }
@@ -141,26 +655,63 @@ pub struct ProjectSummary {
     pub height: u32,
     pub frame_rate: FrameRate,
     pub revision: u64,
+    #[serde(default)]
+    pub sequence_count: usize,
+    #[serde(default)]
+    pub track_count: usize,
+    #[serde(default)]
+    pub clip_count: usize,
     pub can_undo: bool,
     pub can_redo: bool,
 }
 
-fn validate_name(raw: &str) -> Result<String, CoreError> {
+fn validate_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(CoreError::InvalidDimensions {
+            width,
+            height,
+            max: MAX_DIMENSION,
+        });
+    }
+    Ok(())
+}
+
+fn validate_name(raw: &str, kind: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::InvalidProjectName(
-            "project name cannot be empty".into(),
-        ));
+        return Err(CoreError::InvalidProjectName(format!(
+            "{kind} name cannot be empty"
+        )));
     }
     if trimmed.len() > MAX_PROJECT_NAME_LEN {
         return Err(CoreError::InvalidProjectName(format!(
-            "project name length {} exceeds max {MAX_PROJECT_NAME_LEN}",
+            "{kind} name length {} exceeds max {MAX_PROJECT_NAME_LEN}",
             trimmed.len()
         )));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(CoreError::InvalidProjectName(
-            "project name cannot contain control characters".into(),
+        return Err(CoreError::InvalidProjectName(format!(
+            "{kind} name cannot contain control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_source_id(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidProjectModel(
+            "clip source_id cannot be empty".into(),
+        ));
+    }
+    if trimmed.len() > MAX_SOURCE_ID_LEN {
+        return Err(CoreError::InvalidProjectModel(format!(
+            "clip source_id exceeds max length {MAX_SOURCE_ID_LEN}"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidProjectModel(
+            "clip source_id cannot contain control characters".into(),
         ));
     }
     Ok(trimmed.to_owned())
@@ -185,12 +736,93 @@ mod tests {
     #[test]
     fn creates_and_renames_immutably() {
         let original = sample_project();
-        let renamed = original.with_name("  My Edit  ").unwrap();
+        assert_eq!(original.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(original.sequences.len(), 1);
+        assert_eq!(original.track_count(), 2);
+        assert_eq!(original.clip_count(), 0);
 
+        let renamed = original.with_name("  My Edit  ").unwrap();
         assert_eq!(original.name, "Untitled");
         assert_eq!(original.revision, 0);
         assert_eq!(renamed.name, "My Edit");
         assert_eq!(renamed.revision, 1);
+    }
+
+    #[test]
+    fn sequence_track_clip_roundtrip_and_overlap_rejection() {
+        let proj = sample_project();
+        let seq_id = proj.active_sequence_id.clone().unwrap();
+        let v1_id = proj.sequences[0].tracks[0].id.clone();
+
+        let clip1 = Clip::new(
+            ClipId::parse("clip-1").unwrap(),
+            "Intro",
+            "media-001",
+            Tick::ZERO,
+            Tick::from_seconds_i64(5).unwrap(),
+            Tick::ZERO,
+        )
+        .unwrap();
+        let clip2 = Clip::new(
+            ClipId::parse("clip-2").unwrap(),
+            "Body",
+            "media-002",
+            Tick::from_seconds_i64(5).unwrap(),
+            Tick::from_seconds_i64(10).unwrap(),
+            Tick::ZERO,
+        )
+        .unwrap();
+        let overlapping = Clip::new(
+            ClipId::parse("clip-3").unwrap(),
+            "Overlap",
+            "media-003",
+            Tick::from_seconds_i64(3).unwrap(),
+            Tick::from_seconds_i64(4).unwrap(),
+            Tick::ZERO,
+        )
+        .unwrap();
+
+        let with_c1 = proj.with_added_clip(Some(&seq_id), &v1_id, clip1).unwrap();
+        let with_c2 = with_c1
+            .with_added_clip(Some(&seq_id), &v1_id, clip2)
+            .unwrap();
+        assert_eq!(with_c2.clip_count(), 2);
+        assert!(
+            with_c2
+                .with_added_clip(Some(&seq_id), &v1_id, overlapping)
+                .is_err()
+        );
+
+        let bytes = serde_json::to_vec(&with_c2).unwrap();
+        let (decoded, migrated) = Project::from_json_bytes(&bytes).unwrap();
+        assert!(migrated.is_none());
+        assert_eq!(decoded, with_c2);
+
+        let removed = with_c2
+            .with_removed_clip(Some(&seq_id), &v1_id, &ClipId::parse("clip-1").unwrap())
+            .unwrap();
+        assert_eq!(removed.clip_count(), 1);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_project_to_v2() {
+        let v1 = r#"{
+            "schema_version": 1,
+            "id": "proj-legacy",
+            "name": "Legacy Cut",
+            "width": 1280,
+            "height": 720,
+            "frame_rate": { "num": 24, "den": 1 },
+            "revision": 7
+        }"#;
+        let (project, migrated_from) = Project::from_json_bytes(v1.as_bytes()).unwrap();
+        assert_eq!(migrated_from, Some(1));
+        assert_eq!(project.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(project.name, "Legacy Cut");
+        assert_eq!(project.revision, 7);
+        assert_eq!(project.sequences.len(), 1);
+        assert_eq!(project.track_count(), 2);
+        assert_eq!(project.sequences[0].width, 1280);
     }
 
     #[test]

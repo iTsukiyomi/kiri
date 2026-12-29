@@ -31,6 +31,27 @@ pub const MAX_LAYOUT_NODES: usize = 64;
 /// Maximum allowed children in a single split or tab container.
 pub const MAX_LAYOUT_CHILDREN: usize = 16;
 
+/// Default autosave interval in seconds (`0` disables autosave).
+pub const DEFAULT_AUTOSAVE_INTERVAL_SECS: u32 = 60;
+
+/// Minimum non-zero autosave interval in seconds.
+pub const MIN_AUTOSAVE_INTERVAL_SECS: u32 = 10;
+
+/// Maximum autosave interval in seconds (1 hour).
+pub const MAX_AUTOSAVE_INTERVAL_SECS: u32 = 3600;
+
+/// Default number of rolling autosave versions retained per project.
+pub const DEFAULT_AUTOSAVE_VERSIONS: u32 = 5;
+
+/// Minimum rolling autosave versions retained per project.
+pub const MIN_AUTOSAVE_VERSIONS: u32 = 1;
+
+/// Maximum rolling autosave versions retained per project.
+pub const MAX_AUTOSAVE_VERSIONS: u32 = 50;
+
+/// Maximum recent project paths remembered in settings.
+pub const MAX_RECENT_PROJECTS: usize = 10;
+
 /// Theme polarity preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -563,6 +584,49 @@ pub struct Settings {
     /// User keyboard shortcut overrides keyed by command ID (`None` explicitly unbinds).
     #[serde(default)]
     pub shortcuts: BTreeMap<String, Option<String>>,
+    /// Autosave interval in seconds (`0` = disabled, otherwise `10..=3600`).
+    #[serde(default = "default_autosave_interval")]
+    pub autosave_interval_secs: u32,
+    /// Number of rolling autosave snapshots retained per project (`1..=50`).
+    #[serde(default = "default_autosave_versions")]
+    pub autosave_versions_to_keep: u32,
+    /// Most-recently-opened project file paths (newest first, capped at `MAX_RECENT_PROJECTS`).
+    #[serde(default)]
+    pub recent_projects: Vec<String>,
+}
+
+const fn default_autosave_interval() -> u32 {
+    DEFAULT_AUTOSAVE_INTERVAL_SECS
+}
+
+const fn default_autosave_versions() -> u32 {
+    DEFAULT_AUTOSAVE_VERSIONS
+}
+
+/// Validates an autosave interval in seconds (`0` = off, or `10..=3600`).
+///
+/// # Errors
+/// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+pub fn validate_autosave_interval(secs: u32) -> Result<u32, CoreError> {
+    if secs != 0 && !(MIN_AUTOSAVE_INTERVAL_SECS..=MAX_AUTOSAVE_INTERVAL_SECS).contains(&secs) {
+        return Err(CoreError::InvalidSettings(format!(
+            "autosave_interval_secs {secs} must be 0 (off) or in {MIN_AUTOSAVE_INTERVAL_SECS}..={MAX_AUTOSAVE_INTERVAL_SECS}"
+        )));
+    }
+    Ok(secs)
+}
+
+/// Validates the number of rolling autosave versions to keep (`1..=50`).
+///
+/// # Errors
+/// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+pub fn validate_autosave_versions(count: u32) -> Result<u32, CoreError> {
+    if !(MIN_AUTOSAVE_VERSIONS..=MAX_AUTOSAVE_VERSIONS).contains(&count) {
+        return Err(CoreError::InvalidSettings(format!(
+            "autosave_versions_to_keep {count} must be in {MIN_AUTOSAVE_VERSIONS}..={MAX_AUTOSAVE_VERSIONS}"
+        )));
+    }
+    Ok(count)
 }
 
 impl Default for Settings {
@@ -575,12 +639,15 @@ impl Default for Settings {
             ui_scale: DEFAULT_UI_SCALE,
             layout: LayoutNode::default_workspace(),
             shortcuts: BTreeMap::new(),
+            autosave_interval_secs: DEFAULT_AUTOSAVE_INTERVAL_SECS,
+            autosave_versions_to_keep: DEFAULT_AUTOSAVE_VERSIONS,
+            recent_projects: Vec::new(),
         }
     }
 }
 
 impl Settings {
-    /// Validates schema version, UI scale, workspace layout, and shortcut override invariants.
+    /// Validates schema version, UI scale, workspace layout, shortcut overrides, and autosave bounds.
     ///
     /// # Errors
     /// Returns [`CoreError`] if any setting is invalid or the schema version is unsupported.
@@ -594,6 +661,13 @@ impl Settings {
         validate_ui_scale(self.ui_scale)?;
         self.layout.validate()?;
         validate_shortcut_overrides(&self.shortcuts)?;
+        validate_autosave_interval(self.autosave_interval_secs)?;
+        validate_autosave_versions(self.autosave_versions_to_keep)?;
+        if self.recent_projects.len() > MAX_RECENT_PROJECTS {
+            return Err(CoreError::InvalidSettings(format!(
+                "recent_projects exceeds max of {MAX_RECENT_PROJECTS}"
+            )));
+        }
         Ok(())
     }
 
@@ -655,6 +729,50 @@ impl Settings {
         let mut next = self.clone();
         next.shortcuts = shortcuts;
         Ok(next)
+    }
+
+    /// Returns a copy with a validated autosave interval in seconds.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+    pub fn with_autosave_interval(&self, secs: u32) -> Result<Self, CoreError> {
+        let validated = validate_autosave_interval(secs)?;
+        let mut next = self.clone();
+        next.autosave_interval_secs = validated;
+        Ok(next)
+    }
+
+    /// Returns a copy with a validated rolling autosave version cap.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidSettings`] if outside allowed bounds.
+    pub fn with_autosave_versions(&self, count: u32) -> Result<Self, CoreError> {
+        let validated = validate_autosave_versions(count)?;
+        let mut next = self.clone();
+        next.autosave_versions_to_keep = validated;
+        Ok(next)
+    }
+
+    /// Moves `path` to the front of `recent_projects`, deduplicating and capping at `MAX_RECENT_PROJECTS`.
+    #[must_use]
+    pub fn with_recent_project_pushed(&self, path: &str) -> Self {
+        let trimmed = path.trim();
+        let mut next = self.clone();
+        if trimmed.is_empty() {
+            return next;
+        }
+        next.recent_projects.retain(|existing| existing != trimmed);
+        next.recent_projects.insert(0, trimmed.to_owned());
+        next.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        next
+    }
+
+    /// Clears the recent projects list.
+    #[must_use]
+    pub fn with_recent_projects_cleared(&self) -> Self {
+        let mut next = self.clone();
+        next.recent_projects.clear();
+        next
     }
 }
 

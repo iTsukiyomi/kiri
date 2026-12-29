@@ -67,16 +67,24 @@ pub fn read_capped_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, EngineE
     Ok(bytes)
 }
 
-/// Loads and validates a project file from `path`.
+/// Loads, migrates (if legacy v1), and validates a project file from `path`.
 ///
 /// # Errors
 /// Returns [`EngineError`] if the file is missing, exceeds [`MAX_PROJECT_FILE_BYTES`],
 /// contains invalid JSON, or violates project invariants.
 pub fn load_project_file(path: &Path) -> Result<Project, EngineError> {
     let bytes = read_capped_bytes(path, MAX_PROJECT_FILE_BYTES)?;
-    let project: Project = serde_json::from_slice(&bytes)
+    let _json: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|err| EngineError::InvalidParams(format!("invalid project JSON: {err}")))?;
-    project.validate()?;
+    let (project, migrated_from) = Project::from_json_bytes(&bytes)?;
+    if let Some(old_ver) = migrated_from {
+        tracing::info!(
+            path = %path.display(),
+            from = old_ver,
+            to = project.schema_version,
+            "migrated legacy project file"
+        );
+    }
     Ok(project)
 }
 

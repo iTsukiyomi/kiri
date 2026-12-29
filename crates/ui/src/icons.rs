@@ -37,6 +37,14 @@ pub enum Icon {
     Command,
     /// Warning triangle glyph.
     Warning,
+    /// New / add `+` glyph.
+    Plus,
+    /// Open folder glyph.
+    Folder,
+    /// Save disk glyph.
+    Save,
+    /// Restore / close project glyph.
+    Restore,
 }
 
 /// Draws `icon` inside `rect` using crisp geometric strokes in `color`.
@@ -176,6 +184,38 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.50, 0.38), p(0.50, 0.59)], stroke);
             painter.circle_filled(p(0.50, 0.72), min_dim * 0.055, color);
         }
+        Icon::Plus => {
+            painter.line_segment([p(0.50, 0.20), p(0.50, 0.80)], stroke);
+            painter.line_segment([p(0.20, 0.50), p(0.80, 0.50)], stroke);
+        }
+        Icon::Folder => {
+            let tab = [
+                p(0.12, 0.30),
+                p(0.40, 0.30),
+                p(0.48, 0.40),
+                p(0.88, 0.40),
+                p(0.88, 0.78),
+                p(0.12, 0.78),
+                p(0.12, 0.30),
+            ];
+            for pair in tab.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+        }
+        Icon::Save => {
+            let body = Rect::from_min_max(p(0.16, 0.16), p(0.84, 0.84));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let slot = Rect::from_min_max(p(0.30, 0.16), p(0.68, 0.40));
+            painter.rect_stroke(slot, CornerRadius::ZERO, stroke, StrokeKind::Inside);
+            let label = Rect::from_min_max(p(0.28, 0.56), p(0.72, 0.84));
+            painter.rect_stroke(label, CornerRadius::ZERO, stroke, StrokeKind::Inside);
+        }
+        Icon::Restore => {
+            let r = min_dim * 0.34;
+            painter.circle_stroke(rect.center(), r, stroke);
+            painter.line_segment([p(0.20, 0.22), p(0.20, 0.44)], stroke);
+            painter.line_segment([p(0.20, 0.44), p(0.42, 0.44)], stroke);
+        }
     }
 }
 
@@ -213,6 +253,10 @@ mod tests {
             Icon::Keyboard,
             Icon::Command,
             Icon::Warning,
+            Icon::Plus,
+            Icon::Folder,
+            Icon::Save,
+            Icon::Restore,
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in all {

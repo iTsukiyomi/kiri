@@ -158,7 +158,31 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
             id: "project.save".into(),
             title: "Save Project".into(),
             description: "Saves the active project atomically to a JSON file.".into(),
-            category: "Project".into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "pattern": "\\S" }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["path", "project"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "project.save_as".into(),
+            title: "Save Project As".into(),
+            description:
+                "Saves the active project atomically to a new path and updates recent files.".into(),
+            category: "File".into(),
             scope: CommandScope::Headless,
             undoable: false,
             params_schema: json!({
@@ -175,6 +199,284 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "path": { "type": "string" },
                     "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "project.close".into(),
+            title: "Close Project".into(),
+            description: "Closes the active project cleanly and clears its crash-recovery journal."
+                .into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["closed"],
+                "properties": {
+                    "closed": { "type": "boolean" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "sequence.add".into(),
+            title: "Add Sequence".into(),
+            description: "Adds a new sequence with default V1/A1 tracks to the active project."
+                .into(),
+            category: "Project".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 16384 },
+                    "fps_num": { "type": "integer", "minimum": 1, "maximum": 4294967295_u64 },
+                    "fps_den": { "type": "integer", "minimum": 1, "maximum": 4294967295_u64 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["sequence_id", "project"],
+                "properties": {
+                    "sequence_id": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "track.add".into(),
+            title: "Add Track".into(),
+            description: "Adds a video or audio track to a sequence in the active project.".into(),
+            category: "Project".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["name", "kind"],
+                "additionalProperties": false,
+                "properties": {
+                    "sequence_id": { "type": "string", "minLength": 1 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "kind": { "type": "string", "enum": ["video", "audio"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["track_id", "project"],
+                "properties": {
+                    "track_id": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "clip.add".into(),
+            title: "Add Clip".into(),
+            description: "Places a non-overlapping clip onto a track using integer ticks.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["track_id", "name", "source_id", "start_ticks", "duration_ticks"],
+                "additionalProperties": false,
+                "properties": {
+                    "sequence_id": { "type": "string", "minLength": 1 },
+                    "track_id": { "type": "string", "minLength": 1 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "source_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "start_ticks": { "type": "integer", "minimum": 0 },
+                    "duration_ticks": { "type": "integer", "minimum": 1 },
+                    "source_in_ticks": { "type": "integer", "minimum": 0 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["clip_id", "project"],
+                "properties": {
+                    "clip_id": { "type": "string" },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "clip.remove".into(),
+            title: "Remove Clip".into(),
+            description: "Removes a clip from a track by ID.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["track_id", "clip_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "sequence_id": { "type": "string", "minLength": 1 },
+                    "track_id": { "type": "string", "minLength": 1 },
+                    "clip_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: project_summary_schema(),
+        },
+        CommandDescriptor {
+            id: "recent.list".into(),
+            title: "List Recent Projects".into(),
+            description: "Returns recently opened project paths, newest first.".into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["recent_projects"],
+                "properties": {
+                    "recent_projects": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "recent.clear".into(),
+            title: "Clear Recent Projects".into(),
+            description: "Clears the remembered recent projects list.".into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["recent_projects"],
+                "properties": {
+                    "recent_projects": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "autosave.run".into(),
+            title: "Run Autosave".into(),
+            description:
+                "Writes a rolling autosave snapshot of the active project and prunes old versions."
+                    .into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["project_id", "path", "filename", "timestamp_ms", "revision", "byte_len"],
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "timestamp_ms": { "type": "integer" },
+                    "revision": { "type": "integer" },
+                    "byte_len": { "type": "integer" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "autosave.list".into(),
+            title: "List Autosaves".into(),
+            description: "Lists rolling autosave snapshots for the active or given project ID."
+                .into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "project_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["versions"],
+                "properties": {
+                    "versions": { "type": "array", "items": { "type": "object" } }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "recovery.list".into(),
+            title: "List Recovery Journals".into(),
+            description: "Lists unrecovered projects with dirty crash-recovery journals.".into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["candidates"],
+                "properties": {
+                    "candidates": { "type": "array", "items": { "type": "object" } }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "recovery.recover".into(),
+            title: "Recover Project".into(),
+            description: "Restores a project and its edit history from a crash-recovery journal."
+                .into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["project_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "project_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["project", "recovered_entries"],
+                "properties": {
+                    "project": project_summary_schema(),
+                    "recovered_entries": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "recovery.discard".into(),
+            title: "Discard Recovery Journal".into(),
+            description: "Deletes a crash-recovery journal without recovering it.".into(),
+            category: "File".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["project_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "project_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["discarded"],
+                "properties": {
+                    "discarded": { "type": "boolean" }
                 }
             }),
         },
@@ -275,7 +577,9 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
                     "accent_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
                     "ui_scale": { "type": "number", "minimum": 0.75, "maximum": 2.0 },
                     "layout": layout_schema(),
-                    "shortcuts": shortcuts_override_schema()
+                    "shortcuts": shortcuts_override_schema(),
+                    "autosave_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
+                    "autosave_versions_to_keep": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }),
             result_schema: settings_schema(),
@@ -386,6 +690,86 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
             result_schema: shortcuts_snapshot_schema(),
         },
         CommandDescriptor {
+            id: "ui.new_project".into(),
+            title: "New Project…".into(),
+            description: "Opens the New Project dialog.".into(),
+            category: "File".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.open_project".into(),
+            title: "Open Project…".into(),
+            description: "Opens a project file dialog.".into(),
+            category: "File".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.save_project".into(),
+            title: "Save".into(),
+            description: "Saves the active project (prompts for a path if unsaved).".into(),
+            category: "File".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.save_as".into(),
+            title: "Save As…".into(),
+            description: "Saves the active project to a new file path.".into(),
+            category: "File".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.welcome".into(),
+            title: "Welcome Screen".into(),
+            description: "Shows the Welcome screen.".into(),
+            category: "File".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+        },
+        CommandDescriptor {
             id: "ui.settings".into(),
             title: "Settings…".into(),
             description: "Opens the Settings window.".into(),
@@ -487,7 +871,10 @@ fn settings_schema() -> serde_json::Value {
             "accent_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
             "ui_scale": { "type": "number", "minimum": 0.75, "maximum": 2.0 },
             "layout": layout_schema(),
-            "shortcuts": shortcuts_override_schema()
+            "shortcuts": shortcuts_override_schema(),
+            "autosave_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
+            "autosave_versions_to_keep": { "type": "integer", "minimum": 1, "maximum": 50 },
+            "recent_projects": { "type": "array", "items": { "type": "string" } }
         }
     })
 }
@@ -557,7 +944,20 @@ fn shortcuts_snapshot_schema() -> serde_json::Value {
 fn project_summary_schema() -> serde_json::Value {
     json!({
         "type": "object",
-        "required": ["schema_version", "id", "name", "width", "height", "frame_rate", "revision", "can_undo", "can_redo"],
+        "required": [
+            "schema_version",
+            "id",
+            "name",
+            "width",
+            "height",
+            "frame_rate",
+            "revision",
+            "sequence_count",
+            "track_count",
+            "clip_count",
+            "can_undo",
+            "can_redo"
+        ],
         "properties": {
             "schema_version": { "type": "integer" },
             "id": { "type": "string" },
@@ -573,6 +973,9 @@ fn project_summary_schema() -> serde_json::Value {
                 }
             },
             "revision": { "type": "integer" },
+            "sequence_count": { "type": "integer", "minimum": 0 },
+            "track_count": { "type": "integer", "minimum": 0 },
+            "clip_count": { "type": "integer", "minimum": 0 },
             "can_undo": { "type": "boolean" },
             "can_redo": { "type": "boolean" }
         }

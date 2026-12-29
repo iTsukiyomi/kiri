@@ -1,20 +1,26 @@
-//! Stateful headless engine coordinating `kiri-core`, `kiri-render`, command registry, and storage.
+//! Stateful headless engine coordinating `kiri-core`, `kiri-render`, command registry,
+//! rolling autosave, crash-recovery journals, and atomic storage.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiri_core::{
-    AccentColor, BatchResponse, BatchStep, BatchStepResult, CommandDescriptor, CommandResponse,
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, HistorySnapshot, KeyBinding, LayoutNode,
-    PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary, Settings, ShortcutConflict,
-    ThemeMode, Tick, UndoStack, default_keymap, find_conflicts, resolve_keymap,
+    AccentColor, BatchResponse, BatchStep, BatchStepResult, Clip, ClipId, CommandDescriptor,
+    CommandResponse, DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, HistorySnapshot,
+    KeyBinding, LayoutNode, PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary, Sequence,
+    SequenceId, Settings, ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind, UndoStack,
+    default_keymap, find_conflicts, resolve_keymap,
 };
 use kiri_render::{FrameBuffer, render_empty_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::EngineError;
+use crate::recovery::{
+    AutosaveVersion, JournalEntry, RecoveryCandidate, append_journal_entry, clear_journal,
+    list_autosaves, list_recovery_candidates, now_epoch_ms, read_journal_entries, write_autosave,
+};
 use crate::registry::CommandRegistry;
 use crate::settings_storage::{load_settings_file, save_settings_file};
 use crate::storage::{load_project_file, save_project_file};
@@ -88,16 +94,20 @@ pub struct ShortcutsSnapshot {
     pub conflicts: Vec<ShortcutConflict>,
 }
 
-/// Headless Kiri engine owning project state, settings, undo history, and command registry.
+/// Headless Kiri engine owning project state, settings, undo history, registry, and recovery.
 #[derive(Debug)]
 pub struct Engine {
     registry: CommandRegistry,
     project: Option<Project>,
     project_path: Option<PathBuf>,
+    project_dirty: bool,
     undo: UndoStack,
     settings: Settings,
     settings_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     settings_warning: Option<String>,
+    journal_seq: u64,
+    last_autosave_ms: u64,
 }
 
 impl Default for Engine {
@@ -106,10 +116,14 @@ impl Default for Engine {
             registry: CommandRegistry::new(),
             project: None,
             project_path: None,
+            project_dirty: false,
             undo: UndoStack::new(),
             settings: Settings::default(),
             settings_path: None,
+            data_dir: None,
             settings_warning: None,
+            journal_seq: 0,
+            last_autosave_ms: 0,
         }
     }
 }
@@ -123,20 +137,34 @@ impl Engine {
 
     /// Creates a headless engine backed by a versioned settings file at `path`.
     ///
-    /// If the file is missing, defaults are used silently. If the file is corrupt or invalid,
-    /// defaults are loaded without crashing and [`Self::settings_warning`] explains what happened.
+    /// Autosave snapshots and crash-recovery journals default to the parent directory of `path`.
     #[must_use]
     pub fn with_settings_path(path: PathBuf) -> Self {
         let outcome = load_settings_file(&path);
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         Self {
             registry: CommandRegistry::new(),
             project: None,
             project_path: None,
+            project_dirty: false,
             undo: UndoStack::new(),
             settings: outcome.settings,
             settings_path: Some(path),
+            data_dir,
             settings_warning: outcome.warning,
+            journal_seq: 0,
+            last_autosave_ms: 0,
         }
+    }
+
+    /// Overrides the directory used for rolling autosave files and crash-recovery journals.
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
     }
 
     /// Returns a reference to the command registry.
@@ -157,6 +185,12 @@ impl Engine {
         self.settings_path.as_deref()
     }
 
+    /// Returns the configured data directory for autosaves and recovery journals.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
     /// Returns a human-readable warning if loading settings fell back to defaults.
     #[must_use]
     pub fn settings_warning(&self) -> Option<&str> {
@@ -166,6 +200,12 @@ impl Engine {
     /// Dismisses any pending settings load warning.
     pub fn clear_settings_warning(&mut self) {
         self.settings_warning = None;
+    }
+
+    /// Returns whether the open project has unsaved edits since creation, open, or last save.
+    #[must_use]
+    pub const fn is_project_dirty(&self) -> bool {
+        self.project_dirty
     }
 
     /// Atomically persists current settings to `path`.
@@ -198,6 +238,14 @@ impl Engine {
     #[must_use]
     pub fn history_snapshot(&self) -> HistorySnapshot {
         self.undo.snapshot()
+    }
+
+    /// Returns unrecovered crash-recovery candidates discovered in the data directory.
+    #[must_use]
+    pub fn recovery_candidates(&self) -> Vec<RecoveryCandidate> {
+        self.data_dir
+            .as_deref()
+            .map_or_else(Vec::new, list_recovery_candidates)
     }
 
     /// Returns the resolved effective shortcut map (`command_id -> KeyBinding`).
@@ -233,7 +281,6 @@ impl Engine {
             let is_overridden = self.settings.shortcuts.contains_key(&desc.id);
             let conflicts_with = conflict_map.remove(&desc.id).unwrap_or_default();
 
-            // Show commands that have a default shortcut, an override, or are directly interactive UI/edit actions.
             if default_binding.is_some()
                 || is_overridden
                 || desc.id == "ui.history"
@@ -290,45 +337,105 @@ impl Engine {
         frame_rate: FrameRate,
     ) -> Result<ProjectSummary, EngineError> {
         let seq = NEXT_PROJECT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let id = ProjectId::parse(format!("proj-{seq}"))?;
+        let suffix = now_epoch_ms();
+        let id = ProjectId::parse(format!("proj-{suffix}-{seq}"))?;
         let project = Project::new(id, name, width, height, frame_rate)?;
         let summary = project.summary(false, false);
-        self.undo.reset_to(
-            "project.new",
-            &format!("Create \"{}\"", project.name),
-            project.clone(),
-        );
+        let label = format!("Create \"{}\"", project.name);
+        self.undo.reset_to("project.new", &label, project.clone());
         self.project = Some(project);
         self.project_path = None;
+        self.project_dirty = false;
+        self.journal_seq = 0;
+        self.last_autosave_ms = now_epoch_ms();
         Ok(summary)
     }
 
-    /// Opens and validates a project file from disk, replacing the active project.
+    /// Opens, migrates (if legacy v1), and validates a project file from disk.
     ///
     /// # Errors
     /// Returns [`EngineError`] if loading or validation fails.
     pub fn open_project(&mut self, path: &Path) -> Result<ProjectSummary, EngineError> {
         let project = load_project_file(path)?;
         let summary = project.summary(false, false);
-        self.undo.reset_to(
-            "project.open",
-            &format!("Open \"{}\"", project.name),
-            project.clone(),
-        );
+        let label = format!("Open \"{}\"", project.name);
+        self.undo.reset_to("project.open", &label, project.clone());
         self.project = Some(project);
         self.project_path = Some(path.to_path_buf());
+        self.project_dirty = false;
+        self.journal_seq = 0;
+        self.last_autosave_ms = now_epoch_ms();
+        self.record_recent_project(path);
         Ok(summary)
     }
 
-    /// Saves the active project atomically to `path`.
+    /// Saves the active project atomically to `path`, records recent, and clears its recovery journal.
     ///
     /// # Errors
     /// Returns [`EngineError`] if no project is open or writing fails.
     pub fn save_project(&mut self, path: &Path) -> Result<ProjectSummary, EngineError> {
         let project = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
         save_project_file(project, path)?;
+        let id = project.id.as_str().to_owned();
+        let summary = project.summary(self.undo.can_undo(), self.undo.can_redo());
         self.project_path = Some(path.to_path_buf());
-        Ok(project.summary(self.undo.can_undo(), self.undo.can_redo()))
+        self.project_dirty = false;
+        self.journal_seq = 0;
+        self.last_autosave_ms = now_epoch_ms();
+        self.clear_active_journal(&id);
+        self.record_recent_project(path);
+        Ok(summary)
+    }
+
+    /// Closes the active project cleanly and clears its crash-recovery journal.
+    pub fn close_project(&mut self) -> bool {
+        let Some(project) = self.project.take() else {
+            return false;
+        };
+        self.clear_active_journal(project.id.as_str());
+        self.project_path = None;
+        self.project_dirty = false;
+        self.journal_seq = 0;
+        self.undo.clear();
+        true
+    }
+
+    /// Marks a graceful window shutdown by clearing the active recovery journal.
+    pub fn mark_clean_close(&mut self) {
+        if let Some(project) = &self.project {
+            let id = project.id.as_str().to_owned();
+            self.clear_active_journal(&id);
+        }
+    }
+
+    /// Runs a rolling autosave snapshot if the interval has elapsed and unsaved edits exist.
+    pub fn tick_autosave(&mut self, now_ms: u64) -> Option<AutosaveVersion> {
+        let interval_secs = self.settings.autosave_interval_secs;
+        if interval_secs == 0 || !self.project_dirty {
+            return None;
+        }
+        let interval_ms = u64::from(interval_secs).saturating_mul(1000);
+        if now_ms.saturating_sub(self.last_autosave_ms) < interval_ms {
+            return None;
+        }
+        let data_dir = self.data_dir.as_deref()?;
+        let project = self.project.as_ref()?;
+        match write_autosave(
+            data_dir,
+            project,
+            self.settings.autosave_versions_to_keep,
+            now_ms,
+        ) {
+            Ok(version) => {
+                self.last_autosave_ms = now_ms;
+                Some(version)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "autosave failed");
+                self.last_autosave_ms = now_ms;
+                None
+            }
+        }
     }
 
     /// Renders a single frame headlessly using the shared `kiri-render` path.
@@ -404,6 +511,49 @@ impl Engine {
         }
     }
 
+    fn apply_project_edit(&mut self, command_id: &str, label: String, updated: Project) {
+        self.undo.push(command_id, &label, updated.clone());
+        self.project = Some(updated);
+        self.project_dirty = true;
+        self.record_journal(command_id, &label);
+    }
+
+    fn record_journal(&mut self, command_id: &str, label: &str) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        let Some(project) = &self.project else {
+            return;
+        };
+        self.journal_seq = self.journal_seq.saturating_add(1);
+        let entry = JournalEntry {
+            seq: self.journal_seq,
+            timestamp_ms: now_epoch_ms(),
+            command_id: command_id.to_owned(),
+            label: label.to_owned(),
+            revision: project.revision,
+            project_path: self.project_path.as_ref().map(|p| p.display().to_string()),
+            project: project.clone(),
+        };
+        if let Err(err) = append_journal_entry(data_dir, &entry) {
+            tracing::warn!(error = %err, "failed to append crash-recovery journal entry");
+        }
+    }
+
+    fn clear_active_journal(&self, project_id: &str) {
+        if let Some(data_dir) = self.data_dir.as_deref() {
+            clear_journal(data_dir, project_id);
+        }
+    }
+
+    fn record_recent_project(&mut self, path: &Path) {
+        let path_str = path.display().to_string();
+        let next = self.settings.with_recent_project_pushed(&path_str);
+        if let Err(err) = self.commit_settings(next) {
+            tracing::warn!(error = %err, "failed to persist recent projects list");
+        }
+    }
+
     pub(crate) fn dispatch_app_info(&mut self, params: &Value) -> Result<Value, EngineError> {
         ensure_no_extra_keys(params, &[])?;
         to_json_value(&Self::app_info())
@@ -446,12 +596,8 @@ impl Engine {
             return to_json_value(&self.project_summary()?);
         }
         let updated = current.with_name(&parsed.name)?;
-        self.undo.push(
-            "project.rename",
-            &format!("Rename to \"{}\"", updated.name),
-            updated.clone(),
-        );
-        self.project = Some(updated);
+        let label = format!("Rename to \"{}\"", updated.name);
+        self.apply_project_edit("project.rename", label, updated);
         to_json_value(&self.project_summary()?)
     }
 
@@ -463,6 +609,8 @@ impl Engine {
         let applied = match self.undo.undo() {
             Some(previous) => {
                 self.project = Some(previous);
+                self.project_dirty = true;
+                self.record_journal("project.undo", "Undo");
                 true
             }
             None => false,
@@ -479,6 +627,8 @@ impl Engine {
         let applied = match self.undo.redo() {
             Some(next) => {
                 self.project = Some(next);
+                self.project_dirty = true;
+                self.record_journal("project.redo", "Redo");
                 true
             }
             None => false,
@@ -505,14 +655,273 @@ impl Engine {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Params {
+            path: Option<String>,
+        }
+        let parsed: Params = parse_params(params)?;
+        let target = match parsed.path {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+            Some(_) => return Err(EngineError::InvalidParams("path cannot be empty".into())),
+            None => self.project_path.clone().ok_or_else(|| {
+                EngineError::InvalidParams("no save path set; provide 'path' or use Save As".into())
+            })?,
+        };
+        let summary = self.save_project(&target)?;
+        Ok(json!({ "path": target.display().to_string(), "project": summary }))
+    }
+
+    pub(crate) fn dispatch_project_save_as(
+        &mut self,
+        params: &Value,
+    ) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
             path: String,
         }
         let parsed: Params = parse_params(params)?;
         if parsed.path.trim().is_empty() {
             return Err(EngineError::InvalidParams("path cannot be empty".into()));
         }
-        let summary = self.save_project(Path::new(&parsed.path))?;
+        let target = PathBuf::from(&parsed.path);
+        let summary = self.save_project(&target)?;
         Ok(json!({ "path": parsed.path, "project": summary }))
+    }
+
+    pub(crate) fn dispatch_project_close(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        let closed = self.close_project();
+        Ok(json!({ "closed": closed }))
+    }
+
+    pub(crate) fn dispatch_sequence_add(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            name: String,
+            width: Option<u32>,
+            height: Option<u32>,
+            fps_num: Option<u32>,
+            fps_den: Option<u32>,
+        }
+        let parsed: Params = parse_params(params)?;
+        let current = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
+        let width = parsed.width.unwrap_or(current.width);
+        let height = parsed.height.unwrap_or(current.height);
+        let rate = match (parsed.fps_num, parsed.fps_den) {
+            (Some(n), Some(d)) => FrameRate::new(n, d)?,
+            (Some(n), None) => FrameRate::new(n, 1)?,
+            (None, _) => current.frame_rate,
+        };
+        let next_num = current.sequences.len().saturating_add(1);
+        let seq_id = SequenceId::parse(format!("seq-{next_num}"))?;
+        let seq = Sequence::new(seq_id.clone(), &parsed.name, width, height, rate)?;
+        let label = format!("Add sequence \"{}\"", seq.name);
+        let updated = current.with_added_sequence(seq)?;
+        self.apply_project_edit("sequence.add", label, updated);
+        Ok(json!({ "sequence_id": seq_id.as_str(), "project": self.project_summary()? }))
+    }
+
+    pub(crate) fn dispatch_track_add(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            sequence_id: Option<String>,
+            name: String,
+            kind: TrackKind,
+        }
+        let parsed: Params = parse_params(params)?;
+        let current = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
+        let seq_id = parsed.sequence_id.map(SequenceId::parse).transpose()?;
+        let target_seq_id = seq_id
+            .as_ref()
+            .or(current.active_sequence_id.as_ref())
+            .ok_or_else(|| {
+                EngineError::InvalidParams("project has no active sequence".to_owned())
+            })?;
+        let seq = current
+            .sequences
+            .iter()
+            .find(|s| &s.id == target_seq_id)
+            .ok_or_else(|| {
+                EngineError::InvalidParams(format!("sequence '{target_seq_id}' not found"))
+            })?;
+        let next_num = seq.tracks.len().saturating_add(1);
+        let track_id = TrackId::parse(format!("{}-trk-{next_num}", seq.id.as_str()))?;
+        let track = Track::new(track_id.clone(), &parsed.name, parsed.kind)?;
+        let label = format!("Add track \"{}\"", track.name);
+        let updated = current.with_added_track(seq_id.as_ref(), track)?;
+        self.apply_project_edit("track.add", label, updated);
+        Ok(json!({ "track_id": track_id.as_str(), "project": self.project_summary()? }))
+    }
+
+    pub(crate) fn dispatch_clip_add(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            sequence_id: Option<String>,
+            track_id: String,
+            name: String,
+            source_id: String,
+            start_ticks: i64,
+            duration_ticks: i64,
+            #[serde(default)]
+            source_in_ticks: i64,
+        }
+        let parsed: Params = parse_params(params)?;
+        let current = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
+        let seq_id = parsed.sequence_id.map(SequenceId::parse).transpose()?;
+        let track_id = TrackId::parse(&parsed.track_id)?;
+        let next_num = current.clip_count().saturating_add(1);
+        let clip_id = ClipId::parse(format!("clip-{next_num}"))?;
+        let clip = Clip::new(
+            clip_id.clone(),
+            &parsed.name,
+            &parsed.source_id,
+            Tick::from_raw(parsed.start_ticks),
+            Tick::from_raw(parsed.duration_ticks),
+            Tick::from_raw(parsed.source_in_ticks),
+        )?;
+        let label = format!("Add clip \"{}\"", clip.name);
+        let updated = current.with_added_clip(seq_id.as_ref(), &track_id, clip)?;
+        self.apply_project_edit("clip.add", label, updated);
+        Ok(json!({ "clip_id": clip_id.as_str(), "project": self.project_summary()? }))
+    }
+
+    pub(crate) fn dispatch_clip_remove(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            sequence_id: Option<String>,
+            track_id: String,
+            clip_id: String,
+        }
+        let parsed: Params = parse_params(params)?;
+        let current = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
+        let seq_id = parsed.sequence_id.map(SequenceId::parse).transpose()?;
+        let track_id = TrackId::parse(&parsed.track_id)?;
+        let clip_id = ClipId::parse(&parsed.clip_id)?;
+        let updated = current.with_removed_clip(seq_id.as_ref(), &track_id, &clip_id)?;
+        let label = format!("Remove clip \"{}\"", clip_id.as_str());
+        self.apply_project_edit("clip.remove", label, updated);
+        to_json_value(&self.project_summary()?)
+    }
+
+    pub(crate) fn dispatch_recent_list(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        Ok(json!({ "recent_projects": self.settings.recent_projects }))
+    }
+
+    pub(crate) fn dispatch_recent_clear(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        let next = self.settings.with_recent_projects_cleared();
+        self.commit_settings(next)?;
+        Ok(json!({ "recent_projects": self.settings.recent_projects }))
+    }
+
+    pub(crate) fn dispatch_autosave_run(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        let project = self.project.as_ref().ok_or(EngineError::NoProjectOpen)?;
+        let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+            EngineError::InvalidParams("no data directory configured for autosave".into())
+        })?;
+        let ts = now_epoch_ms();
+        let version = write_autosave(
+            data_dir,
+            project,
+            self.settings.autosave_versions_to_keep,
+            ts,
+        )?;
+        self.last_autosave_ms = ts;
+        to_json_value(&version)
+    }
+
+    pub(crate) fn dispatch_autosave_list(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            project_id: Option<String>,
+        }
+        let parsed: Params = parse_params(params)?;
+        let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+            EngineError::InvalidParams("no data directory configured for autosave".into())
+        })?;
+        let id = match parsed.project_id {
+            Some(id) => id,
+            None => self
+                .project
+                .as_ref()
+                .ok_or(EngineError::NoProjectOpen)?
+                .id
+                .as_str()
+                .to_owned(),
+        };
+        let versions = list_autosaves(data_dir, &id);
+        Ok(json!({ "versions": versions }))
+    }
+
+    pub(crate) fn dispatch_recovery_list(&mut self, params: &Value) -> Result<Value, EngineError> {
+        ensure_no_extra_keys(params, &[])?;
+        let candidates = self.recovery_candidates();
+        Ok(json!({ "candidates": candidates }))
+    }
+
+    pub(crate) fn dispatch_recovery_recover(
+        &mut self,
+        params: &Value,
+    ) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            project_id: String,
+        }
+        let parsed: Params = parse_params(params)?;
+        let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+            EngineError::InvalidParams("no data directory configured for recovery".into())
+        })?;
+        let entries = read_journal_entries(data_dir, &parsed.project_id)?;
+        let Some(last) = entries.last() else {
+            return Err(EngineError::ProjectNotFound(format!(
+                "no valid entries in recovery journal for '{}'",
+                parsed.project_id
+            )));
+        };
+
+        for (i, entry) in entries.iter().enumerate() {
+            if i == 0 {
+                self.undo
+                    .reset_to(&entry.command_id, &entry.label, entry.project.clone());
+            } else {
+                self.undo
+                    .push(&entry.command_id, &entry.label, entry.project.clone());
+            }
+        }
+        self.project = Some(last.project.clone());
+        self.project_path = last.project_path.as_ref().map(PathBuf::from);
+        self.project_dirty = true;
+        self.journal_seq = last.seq;
+        self.last_autosave_ms = now_epoch_ms();
+        Ok(json!({
+            "project": self.project_summary()?,
+            "recovered_entries": entries.len()
+        }))
+    }
+
+    pub(crate) fn dispatch_recovery_discard(
+        &mut self,
+        params: &Value,
+    ) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            project_id: String,
+        }
+        let parsed: Params = parse_params(params)?;
+        if let Some(data_dir) = self.data_dir.as_deref() {
+            clear_journal(data_dir, &parsed.project_id);
+            Ok(json!({ "discarded": true }))
+        } else {
+            Ok(json!({ "discarded": false }))
+        }
     }
 
     pub(crate) fn dispatch_history_list(&mut self, params: &Value) -> Result<Value, EngineError> {
@@ -538,6 +947,8 @@ impl Engine {
             )));
         };
         self.project = Some(target);
+        self.project_dirty = true;
+        self.record_journal("history.jump", &format!("Jump to state #{}", parsed.index));
         Ok(json!({
             "project": self.project_summary()?,
             "history": self.undo.snapshot()
@@ -571,6 +982,8 @@ impl Engine {
             ui_scale: Option<f32>,
             layout: Option<LayoutNode>,
             shortcuts: Option<BTreeMap<String, Option<String>>>,
+            autosave_interval_secs: Option<u32>,
+            autosave_versions_to_keep: Option<u32>,
         }
         let parsed: Params = parse_params(params)?;
         let mut next = self.settings.clone();
@@ -593,6 +1006,12 @@ impl Engine {
         }
         if let Some(shortcuts) = parsed.shortcuts {
             next = next.with_shortcuts(shortcuts)?;
+        }
+        if let Some(secs) = parsed.autosave_interval_secs {
+            next = next.with_autosave_interval(secs)?;
+        }
+        if let Some(versions) = parsed.autosave_versions_to_keep {
+            next = next.with_autosave_versions(versions)?;
         }
 
         self.commit_settings(next)?;

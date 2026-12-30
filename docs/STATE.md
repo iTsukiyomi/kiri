@@ -6,6 +6,34 @@
 - **Step 03: done** — Commands, unlimited undo/redo, history panel, command palette, and shortcuts (`K03.1`-`K03.6`). Approved by user.
 - **Step 04: done** — Project model and safety (`K04.1`-`K04.7`). Approved by user.
 - **Step 05: done** — Media import and library (`K05.1`-`K05.6`). Approved by user.
+- **Step 06: done** — Video playback engine (`K06.1`-`K06.6`). Approved by user.
+
+## Built in Step 06
+- **Core (`kiri-core`):**
+  - `crates/core/src/media.rs`: added `ColorMatrix` (`bt601`, `bt709`, `bt2020`), `ColorRange` (`limited` TV, `full` PC), `PlaybackResolution` (`full`, `half`, `quarter` with even-dimension scaling), `ViewerZoomMode` (`fit` | `zoom`), and optional `color_matrix`/`color_range` metadata fields (backwards compatible with v3 projects).
+  - `crates/core/src/settings.rs`: added `playback_resolution` (default `full`) and `with_playback_resolution`.
+  - `crates/core/src/shortcut.rs`: added conflict-free playback shortcuts: `viewer.play_pause` (`Space`), `viewer.shuttle_reverse` (`J`), `viewer.shuttle_stop` (`K`), `viewer.shuttle_forward` (`L`), `viewer.step_back` (`Left`), `viewer.step_forward` (`Right`), `viewer.toggle_fullscreen` (`F`), and `viewer.zoom_fit` (`Shift+Z`).
+- **Media (`kiri-media` — zero `unsafe`, zero new crates):**
+  - `crates/media/src/probe.rs`: extracts `color_space` and `color_range` tags from `ffprobe` (`classify_color_matrix`, `classify_color_range` with SD/HD/UHD and `yuvj*` fallbacks).
+  - `crates/media/src/decoder.rs`: added `FrameDecoder` trait + `FfmpegCliDecoder` (planar `yuv420p` video decoding + `rgba` still decoding with timeouts and caps), `FrameIndex` (exact rational math for **23.976, 29.97, 60**, plus real sorted packet PTS index for **VFR** clips), and bounded LRU `FrameCache` (default `256 MiB`, hit/miss/eviction metrics).
+- **Render (`kiri-render`):**
+  - `crates/render/src/color.rs`: shared exact ITU-R `yuv_coefficients`, `ycbcr_to_rgb8`, and `yuv420p_to_rgba8` supporting **BT.601 / BT.709 / BT.2020** × **Limited (TV) / Full (PC)** — matching the viewer WGSL shader so preview and headless render share exact colour math.
+- **Engine (`kiri-engine`):**
+  - `crates/engine/src/viewer.rs` + `commands.rs` + `registry.rs`: registered `viewer.load`, `viewer.status`, `viewer.play`, `viewer.pause`, `viewer.play_pause`, `viewer.shuttle`, `viewer.seek`, `viewer.step`, `viewer.frame`, `viewer.set_zoom`, `viewer.toggle_fullscreen`, `viewer.cache_stats`, and `viewer.cache_clear`. Wired `playback_resolution` into `settings.set` and exposed shared `frame_cache()`.
+- **UI (`kiri-ui`):**
+  - `crates/ui/src/inspector_panel.rs`: increased top/bottom Inspector padding (`12 px` top, `12 px + 14 px` bottom), hides `Video codec` on still images/sequences, shows `Format: JPEG/PNG/...` instead of `Container: IMAGE2`, and maps FFmpeg pixel format strings to human-readable labels (e.g. `yuvj444p` → `YUV 4:4:4 (full)` with raw format in hover tooltip).
+  - `crates/media/src/decoder.rs` + `crates/ui/src/app.rs`: added persistent single-process **`VideoStreamReader`** piping continuous raw `yuv420p` frames so forward playback runs smoothly without spawning a new `ffmpeg` process per frame; capped still preview decode at `1920×1080` so 5K+ JPEGs open instantaneously; enabled **loop playback by default** in both forward and reverse shuttle; replaced fixed `1.12×` scroll step with gentle delta-proportional exponential zoom (`1.0018^clamped_delta`, ~10% max per notch).
+  - `crates/ui/src/viewer_gpu.rs`: hardware-accelerated `wgpu` **WGSL planar YUV420p→RGB shader** via `eframe::egui_wgpu::CallbackTrait` (zero `unsafe`, zero new crates), uploading `Y`/`U`/`V` `R8Unorm` textures directly with matrix/range uniforms. Falls back safely to CPU texture upload in headless tests without `wgpu_render_state`.
+  - `crates/ui/src/viewer_panel.rs`: live viewer stage with metadata/colour badge (`BT.601 TV`, `BT.709 TV`, `VFR`), scroll-wheel zoom, drag-to-pan, double-click Fit/100%, slim transport bar (timecode/duration, Step Back, Play/Pause, Step Forward, JKL shuttle speed chip, interactive scrub line, resolution cycler pill, zoom dropdown, fullscreen toggle).
+  - `crates/ui/src/app.rs` + `dock.rs` + `apps/kiri/src/main.rs`: wired `KiriApp::new_with_wgpu`, coalescing background decode worker (`kiri-frame-decode`), real-time JKL shuttle playback clock, **instant single-click preview from Media panel into Viewer**, and full-viewport fullscreen mode (`F` / `Escape`).
+  - `crates/ui/src/settings_window.rs`: added incremental **`Playback`** sidebar category with **`Playback resolution`** (`Full | Half | Quarter`).
+  - `crates/ui/src/icons.rs`: added `Play`, `Pause`, `StepBack`, `StepForward`, `Fullscreen`, and `ExitFullscreen`.
+- **Media multi-select, clipboard & spring-loaded bins (user polish request during Step 06):**
+  - `crates/engine/src/media_ops.rs` + `commands.rs` + `registry.rs`: added headless undoable **`media.copy`** (duplicates library entries into a target bin with new `MediaId`s, non-destructively) plus UI-scope commands **`ui.select_all_media`**, **`ui.copy_media`**, **`ui.cut_media`**, and **`ui.paste_media`**.
+  - `crates/core/src/shortcut.rs`: added conflict-free defaults `Ctrl+A` (`ui.select_all_media`), `Ctrl+C` (`ui.copy_media`), `Ctrl+X` (`ui.cut_media`), and `Ctrl+V` (`ui.paste_media`).
+  - `crates/ui/src/media_panel.rs`: added multi-selection (`Ctrl+Click` toggle, `Shift+Click` contiguous range with anchor, `Ctrl+A`, empty-space **marquee/rubber-band drag** in both Grid & List views), in-app Copy/Cut/Paste clipboard (dimmed Cut cards, `N selected` / `N cut ×` / `N copied ×` status bar), multi-item context menu actions (`Copy`, `Cut`, `Paste Here`, `Label`, `Move to Bin`, `Remove`), empty-area & bin context menus, multi-item drag ghost badge, **`All Media` breadcrumb drop-to-root target**, and **1-second spring-loaded bin auto-open** with animated bottom progress bar while dragging clips over a bin.
+  - `crates/ui/src/app.rs`: handles `egui::Event::Copy`/`Cut`/`Paste` when no text input is focused (because winit/egui translates `Ctrl+C/X/V` into clipboard events instead of `Event::Key`), guards `Ctrl+A/C/X/V` from stealing input while typing in search/rename fields, and adds `Cut`, `Copy`, `Paste`, `Select All`, and `Delete` rows to the `Edit` menu.
+  - Breadcrumb spring-load & polish: full nested ancestor path (`All Media / Parent / Current`) now acts as both a drop target and a 1-second spring-loaded navigate target (`advance_spring_load` + `build_bin_chain`, 16 ms repaint interval capped to remaining time + immediate `request_repaint()` on trigger for instant opening); added `ui.delete_media` (`Delete` key, `Edit -> Delete`, context menu `Delete (N)`); changed default `project.redo` shortcut from `Ctrl+Shift+Z` to **`Ctrl+Y`**.
 
 ## Built in Step 05
 - **Core (`kiri-core`):**
@@ -135,6 +163,13 @@
 - **Project rule update:** Updated `AGENTS.md` and `.agents/workflows/step.md` to require user approval before committing each step.
 
 ## Measured numbers (Windows 11 / MSVC, release build)
+- **Step 06:**
+  - `kiri.exe`: `18,381,824` bytes (~17.53 MB, `+397,824` bytes / `+0.38 MB` vs Step 05; zero new external crates)
+  - `kiri-cli.exe`: `3,601,408` bytes (~3.43 MB, `+202,752` bytes / `+0.19 MB` vs Step 05)
+  - `kiri.exe` settled idle RAM (`t=3s..6s`, Welcome screen): `172.9 MB` -> `172.9 MB` (target `< 250 MB`)
+  - `kiri.exe` settled idle CPU (`t=3s..6s`, 3s window): `0 s` delta
+  - `cargo test`: **105 passed, 0 failed** (`kiri`: 1, `kiri-cli`: 3 unit + 10 integration incl. real 29.97 fps quarter-res decode, `kiri-core`: 31, `kiri-engine`: 21 incl. real 23.976/29.97/60 fps stepping, JKL, zoom, fullscreen, cache hit/miss, `kiri-media`: 8 incl. VFR PTS index & LRU eviction, `kiri-render`: 4 incl. BT.601/709/2020 TV/PC colour tests, `kiri-ui`: 27).
+  - Clean exit verified in live screenshot run (`CloseMainWindow` + `WaitForExit(3000)` -> `True`).
 - **Step 05:**
   - `kiri.exe`: `17,984,000` bytes (~17.15 MB, `+1,419,264` bytes / `+1.35 MB` vs Step 04; zero new external crates)
   - `kiri-cli.exe`: `3,398,656` bytes (~3.24 MB, `+979,456` bytes / `+0.93 MB` vs Step 04)
@@ -171,6 +206,8 @@
   - `cargo test`: 36 passed, 0 failed.
 
 ## Known issues & unverified items
+- **Verified visually via real DPI-aware screenshots (Step 06):** Clicking `SMPTE_601_23976.mp4` and `Test_Bars_2997.mp4` in Media instantly loads and renders crisp hardware-accelerated `wgpu` WGSL YUV420p→RGB frames with exact **`BT.601 TV`** and **`BT.709 TV`** badges, pressing `Right` 5 times steps timecode accurately to `00:00:00:05 / 00:00:04:00` and advances the scrub bar, Inspector updates in sync, and **`Settings -> Playback`** shows `Playback resolution` (`Full | Half | Quarter`) aligned cleanly to the spine.
+- **Not verified interactively by hand in Step 06:** Real-time continuous `Space`/`J`/`K`/`L` shuttle playback smoothness on a real 1080p30 clip (subprocess `ffmpeg` per-frame decode is accurate for stepping/scrubbing, while sustained 30/60 fps real-time playback will benefit from the future persistent `rsmpeg` decoder behind `FrameDecoder`), interactive fullscreen toggle, live BT.2020/PC clip rendering, and Linux Wayland/X11 builds.
 - **`rsmpeg` deferred behind `MediaBackend` trait:** This Windows environment has `ffmpeg`/`ffprobe` 9.1 CLI installed via WinGet, with no `clang`, `libclang`, `vcpkg`, or FFmpeg C dev headers/libs (`FFMPEG_DIR`). `crates/media` implements the real `MediaBackend` trait via `FfmpegCliBackend` (zero `unsafe`, zero new crates) so probing (including VFR), image sequences, and thumbnails work immediately; `rsmpeg` can replace this adapter in-process once an FFmpeg SDK + `libclang` environment is configured.
 - **Not verified interactively by hand in Step 05:** Live OS file drag-and-drop onto the window from Windows Explorer, interactive mouse click on `Relink File…` picker, live `VFR` badge rendering in UI from a freshly captured variable-frame-rate phone video (unit-tested in `crates/media/src/probe.rs`), and the 100-mixed-files background progress bar inside the GUI (verified headlessly via `kiri-cli` and visually with the 7-item showcase project).
 - **Verified visually via real DPI-aware screenshots (Step 05):** Populated Media **Grid view** with real FFmpeg thumbnails, `B-Roll` bin with cobalt dot, colour label stripes, `SEQ` + `5f` sequence badge, `OFFLINE` badge + red label, audio waveform glyph, crisp `24 px` Search bar; **List view** with selected row left accent bar, label dots, `OFF` & `SEQ` badges; **Inspector** showing `Online`, `160×90`, `24 fps`, `00:00:02:00`, `MP4`, `h264`, `yuv420p`, `9 KB`, label swatch picker, bin dropdown, unclipped truncated source path; **`Settings -> Media`** (Dark & Light) with `Thumbnail cache size` slider, presets, and `Clear Cache` aligned to spine; expanded **`File` menu** with `Import Media…` (`Ctrl+I`) and `Import Folder…`.

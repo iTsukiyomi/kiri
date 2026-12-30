@@ -2,6 +2,10 @@
 //!
 //! Both preview and export share this crate so rendered output stays consistent.
 
+pub mod color;
+
+pub use color::{YuvCoefficients, ycbcr_to_rgb8, yuv_coefficients, yuv420p_to_rgba8};
+
 use kiri_core::{Project, Tick};
 use thiserror::Error;
 

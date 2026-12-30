@@ -270,19 +270,32 @@ pub fn normalize_key_name(raw: &str) -> Option<&'static str> {
 /// Kiri's own original default keymap for currently implemented commands.
 #[must_use]
 pub fn default_keymap() -> BTreeMap<String, KeyBinding> {
-    let entries: [(&str, bool, bool, bool, &str); 12] = [
+    let entries: [(&str, bool, bool, bool, &str); 25] = [
         ("app.quit", true, false, false, "Q"),
         ("layout.reset", true, false, true, "0"),
-        ("project.redo", true, false, true, "Z"),
+        ("project.redo", true, false, false, "Y"),
         ("project.undo", true, false, false, "Z"),
         ("ui.about", false, false, false, "F1"),
         ("ui.command_palette", true, false, false, "K"),
+        ("ui.copy_media", true, false, false, "C"),
+        ("ui.cut_media", true, false, false, "X"),
+        ("ui.delete_media", false, false, false, "Delete"),
         ("ui.import_media", true, false, false, "I"),
         ("ui.new_project", true, false, false, "N"),
         ("ui.open_project", true, false, false, "O"),
+        ("ui.paste_media", true, false, false, "V"),
         ("ui.save_as", true, false, true, "S"),
         ("ui.save_project", true, false, false, "S"),
+        ("ui.select_all_media", true, false, false, "A"),
         ("ui.settings", true, false, false, ","),
+        ("viewer.play_pause", false, false, false, "Space"),
+        ("viewer.shuttle_forward", false, false, false, "L"),
+        ("viewer.shuttle_reverse", false, false, false, "J"),
+        ("viewer.shuttle_stop", false, false, false, "K"),
+        ("viewer.step_back", false, false, false, "Left"),
+        ("viewer.step_forward", false, false, false, "Right"),
+        ("viewer.toggle_fullscreen", false, false, false, "F"),
+        ("viewer.zoom_fit", false, false, true, "Z"),
     ];
     let mut map = BTreeMap::new();
     for (cmd_id, primary, alt, shift, key) in entries {
@@ -427,6 +440,8 @@ mod tests {
         let defaults = default_keymap();
         assert!(!defaults.is_empty());
         assert!(find_conflicts(&defaults).is_empty());
+        assert_eq!(defaults["project.redo"].canonical_string(), "Ctrl+Y");
+        assert_eq!(defaults["ui.delete_media"].canonical_string(), "Delete");
     }
 
     #[test]

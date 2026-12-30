@@ -458,6 +458,84 @@ impl Engine {
         Ok(json!({ "moved": moved, "project": self.project_summary()? }))
     }
 
+    pub(crate) fn dispatch_media_copy(&mut self, params: &Value) -> Result<Value, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            media_ids: Vec<String>,
+            bin_id: Option<String>,
+        }
+        let parsed: Params = parse_params(params)?;
+        if parsed.media_ids.is_empty() {
+            return Err(EngineError::InvalidParams(
+                "media_ids cannot be empty".to_owned(),
+            ));
+        }
+        let ids: Vec<MediaId> = parsed
+            .media_ids
+            .into_iter()
+            .map(MediaId::parse)
+            .collect::<Result<_, _>>()?;
+        let bin_id = parsed.bin_id.map(BinId::parse).transpose()?;
+
+        let sources: Vec<MediaItem> = {
+            let current = self.project().ok_or(EngineError::NoProjectOpen)?;
+            if let Some(target_bin) = &bin_id
+                && !current.bins.iter().any(|b| &b.id == target_bin)
+            {
+                return Err(EngineError::InvalidParams(format!(
+                    "bin '{target_bin}' not found"
+                )));
+            }
+            let id_set: BTreeSet<&str> = ids.iter().map(MediaId::as_str).collect();
+            current
+                .media
+                .iter()
+                .filter(|m| id_set.contains(m.id.as_str()))
+                .cloned()
+                .collect()
+        };
+        if sources.is_empty() {
+            return Err(EngineError::InvalidParams(
+                "no matching media items found to copy".to_owned(),
+            ));
+        }
+
+        let ts = now_epoch_ms();
+        let mut duplicates = Vec::with_capacity(sources.len());
+        let mut copied_ids = Vec::with_capacity(sources.len());
+        for src in sources {
+            let new_id = self.next_media_id()?;
+            copied_ids.push(new_id.as_str().to_owned());
+            let dup = MediaItem::new(
+                new_id,
+                &src.name,
+                &src.path,
+                src.kind,
+                bin_id.clone(),
+                src.label,
+                src.metadata,
+                src.offline,
+                ts,
+            )?;
+            duplicates.push(dup);
+        }
+        let copied = duplicates.len();
+        let current = self.project().ok_or(EngineError::NoProjectOpen)?;
+        let label = if copied == 1 {
+            "Copy media item".to_owned()
+        } else {
+            format!("Copy {copied} media items")
+        };
+        let updated = current.with_added_media_batch(duplicates)?;
+        self.apply_project_edit_public("media.copy", label, updated);
+        Ok(json!({
+            "copied_ids": copied_ids,
+            "copied": copied,
+            "project": self.project_summary()?,
+        }))
+    }
+
     pub(crate) fn dispatch_media_set_label(
         &mut self,
         params: &Value,

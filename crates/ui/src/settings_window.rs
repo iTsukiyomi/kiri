@@ -8,7 +8,8 @@ use kiri_engine::{
     AccentColor, CommandDescriptor, DEFAULT_ACCENT_HEX, DEFAULT_AUTOSAVE_INTERVAL_SECS,
     DEFAULT_AUTOSAVE_VERSIONS, DEFAULT_THUMBNAIL_CACHE_MB, EditorTheme, MAX_AUTOSAVE_VERSIONS,
     MAX_THUMBNAIL_CACHE_MB, MAX_UI_SCALE, MIN_AUTOSAVE_VERSIONS, MIN_THUMBNAIL_CACHE_MB,
-    MIN_UI_SCALE, Settings, ThemeMode, default_keymap, find_conflicts, resolve_keymap,
+    MIN_UI_SCALE, PlaybackResolution, Settings, ThemeMode, default_keymap, find_conflicts,
+    resolve_keymap,
 };
 
 use crate::icons::{Icon, icon_widget, paint_icon};
@@ -32,15 +33,17 @@ pub enum SettingsCategory {
     Application,
     Project,
     Media,
+    Playback,
     Shortcuts,
 }
 
 impl SettingsCategory {
     /// All currently implemented categories in sidebar order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Application,
         Self::Project,
         Self::Media,
+        Self::Playback,
         Self::Shortcuts,
     ];
 
@@ -51,6 +54,7 @@ impl SettingsCategory {
             Self::Application => "Application",
             Self::Project => "Project",
             Self::Media => "Media",
+            Self::Playback => "Playback",
             Self::Shortcuts => "Shortcuts",
         }
     }
@@ -62,6 +66,7 @@ impl SettingsCategory {
             Self::Application => Icon::Settings,
             Self::Project => Icon::Save,
             Self::Media => Icon::Media,
+            Self::Playback => Icon::Viewer,
             Self::Shortcuts => Icon::Keyboard,
         }
     }
@@ -155,6 +160,7 @@ impl SettingsWindowState {
             || self.draft.autosave_interval_secs != saved.autosave_interval_secs
             || self.draft.autosave_versions_to_keep != saved.autosave_versions_to_keep
             || self.draft.thumbnail_cache_mb != saved.thumbnail_cache_mb
+            || self.draft.playback_resolution != saved.playback_resolution
     }
 
     /// Returns whether the draft matches factory appearance defaults.
@@ -213,6 +219,11 @@ impl SettingsWindowState {
                 "thumbnail_cache_mb".into(),
                 serde_json::json!(self.draft.thumbnail_cache_mb),
             );
+        }
+        if self.draft.playback_resolution != saved.playback_resolution
+            && let Ok(val) = serde_json::to_value(self.draft.playback_resolution)
+        {
+            map.insert("playback_resolution".into(), val);
         }
         if map.is_empty() {
             None
@@ -393,6 +404,9 @@ pub fn draw_settings_window(
                         }
                         SettingsCategory::Media => {
                             draw_media_settings_pane(ui, state, tokens, &mut actions);
+                        }
+                        SettingsCategory::Playback => {
+                            draw_playback_settings_pane(ui, state, tokens);
                         }
                         SettingsCategory::Shortcuts => {
                             draw_shortcuts_pane(ui, state, commands, tokens);
@@ -1541,6 +1555,85 @@ fn draw_scale_row(
     ui.add_space(SPACE_1_5);
 }
 
+fn draw_playback_settings_pane(
+    ui: &mut egui::Ui,
+    state: &mut SettingsWindowState,
+    tokens: &ThemeTokens,
+) {
+    let show_res = setting_matches_query(
+        &state.search,
+        "Playback resolution",
+        "Decode resolution for smoother viewer playback.",
+        "playback resolution full half quarter proxy viewer decode speed",
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("kiri_settings_playback_scroll")
+        .max_height(ui.available_height())
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 6,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if !show_res {
+                        draw_empty_search(ui, &mut state.search, tokens);
+                        return;
+                    }
+                    ui.add_space(SPACE_2);
+                    ui.horizontal(|ui| {
+                        draw_row_label(
+                            ui,
+                            "Playback resolution",
+                            "Decode resolution for smoother viewer playback.",
+                            tokens,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            Frame::new()
+                                .fill(tokens.keycap_bg)
+                                .stroke(Stroke::new(1.0, tokens.border))
+                                .corner_radius(CornerRadius::same(RADIUS_MEDIUM))
+                                .inner_margin(Margin::same(2))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for mode in PlaybackResolution::ALL.into_iter().rev() {
+                                        let selected = state.draft.playback_resolution == mode;
+                                        let btn = egui::Button::new(
+                                            RichText::new(mode.display_name())
+                                                .size(FONT_SIZE_SMALL)
+                                                .color(if selected {
+                                                    tokens.text_primary
+                                                } else {
+                                                    tokens.text_secondary
+                                                }),
+                                        )
+                                        .fill(if selected {
+                                            tokens.control_bg
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if selected {
+                                            Stroke::new(1.0, tokens.border_strong)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(CornerRadius::same(RADIUS_SMALL));
+                                        if ui.add(btn).clicked() && !selected {
+                                            state.draft.playback_resolution = mode;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(SPACE_2);
+                });
+        });
+}
+
 fn draw_media_settings_pane(
     ui: &mut egui::Ui,
     state: &mut SettingsWindowState,
@@ -1859,6 +1952,9 @@ fn draw_footer_bar(
                 || state.draft.autosave_versions_to_keep != DEFAULT_AUTOSAVE_VERSIONS
         }
         SettingsCategory::Media => state.draft.thumbnail_cache_mb != DEFAULT_THUMBNAIL_CACHE_MB,
+        SettingsCategory::Playback => {
+            state.draft.playback_resolution != PlaybackResolution::default()
+        }
         SettingsCategory::Shortcuts => !state.draft.shortcuts.is_empty(),
     };
 
@@ -1901,6 +1997,9 @@ fn draw_footer_bar(
                 SettingsCategory::Media => {
                     "Preview default media cache size (click Apply or Done to save)"
                 }
+                SettingsCategory::Playback => {
+                    "Preview default playback resolution (click Apply or Done to save)"
+                }
                 SettingsCategory::Shortcuts => {
                     "Preview default shortcuts (click Apply or Done to save)"
                 }
@@ -1931,6 +2030,9 @@ fn draw_footer_bar(
                     }
                     SettingsCategory::Media => {
                         state.draft.thumbnail_cache_mb = DEFAULT_THUMBNAIL_CACHE_MB;
+                    }
+                    SettingsCategory::Playback => {
+                        state.draft.playback_resolution = PlaybackResolution::default();
                     }
                     SettingsCategory::Shortcuts => {
                         state.draft.shortcuts.clear();

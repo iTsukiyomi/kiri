@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kiri_core::{
-    DEFAULT_STILL_DURATION_SECS, FrameRate, MediaKind, MediaMetadata, TICKS_PER_SECOND, Tick,
+    ColorMatrix, ColorRange, DEFAULT_STILL_DURATION_SECS, FrameRate, MediaKind, MediaMetadata,
+    TICKS_PER_SECOND, Tick,
 };
 use serde::Deserialize;
 
@@ -434,6 +435,10 @@ struct FfprobeStream {
     #[serde(default)]
     pix_fmt: Option<String>,
     #[serde(default)]
+    color_space: Option<String>,
+    #[serde(default)]
+    color_range: Option<String>,
+    #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
@@ -553,6 +558,12 @@ fn parse_ffprobe_report(
         meta.pixel_format = v.pix_fmt.clone();
         meta.width = v.width.filter(|&w| w > 0);
         meta.height = v.height.filter(|&h| h > 0);
+        let height_val = meta.height.unwrap_or(1080);
+        meta.color_matrix = Some(classify_color_matrix(v.color_space.as_deref(), height_val));
+        meta.color_range = Some(classify_color_range(
+            v.color_range.as_deref(),
+            v.pix_fmt.as_deref(),
+        ));
         meta.rotation_deg = v
             .side_data_list
             .iter()
@@ -614,6 +625,51 @@ fn parse_ffprobe_report(
         time_base,
         should_sample_vfr,
     })
+}
+
+/// Maps an FFprobe `color_space` tag (or height fallback) to Kiri's [`ColorMatrix`].
+#[must_use]
+pub fn classify_color_matrix(raw: Option<&str>, height: u32) -> ColorMatrix {
+    if let Some(tag) = raw.map(|s| s.trim().to_ascii_lowercase()) {
+        if tag.contains("2020") {
+            return ColorMatrix::Bt2020;
+        }
+        if tag.contains("709") {
+            return ColorMatrix::Bt709;
+        }
+        if tag.contains("601")
+            || tag.contains("470")
+            || tag.contains("smpte170m")
+            || tag.contains("fcc")
+        {
+            return ColorMatrix::Bt601;
+        }
+    }
+    if height < 720 {
+        ColorMatrix::Bt601
+    } else if height > 2160 {
+        ColorMatrix::Bt2020
+    } else {
+        ColorMatrix::Bt709
+    }
+}
+
+/// Maps an FFprobe `color_range` tag (or `yuvj*` pixel format) to Kiri's [`ColorRange`].
+#[must_use]
+pub fn classify_color_range(raw: Option<&str>, pix_fmt: Option<&str>) -> ColorRange {
+    if let Some(tag) = raw.map(|s| s.trim().to_ascii_lowercase()) {
+        if tag == "pc" || tag == "jpeg" || tag == "full" {
+            return ColorRange::Full;
+        }
+        if tag == "tv" || tag == "mpeg" || tag == "limited" {
+            return ColorRange::Limited;
+        }
+    }
+    if pix_fmt.is_some_and(|p| p.starts_with("yuvj")) {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    }
 }
 
 /// Exact integer comparison between `r_frame_rate` and `avg_frame_rate` (> 1% mismatch => VFR).

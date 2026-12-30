@@ -1006,6 +1006,82 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
             }),
         },
         CommandDescriptor {
+            id: "media.copy".into(),
+            title: "Copy Media to Bin".into(),
+            description: "Duplicates media library entries into a bin (or root when bin_id is null) without duplicating source files.".into(),
+            category: "Media".into(),
+            scope: CommandScope::Headless,
+            undoable: true,
+            params_schema: json!({
+                "type": "object",
+                "required": ["media_ids", "bin_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "media_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "bin_id": { "type": ["string", "null"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["copied_ids", "copied", "project"],
+                "properties": {
+                    "copied_ids": { "type": "array", "items": { "type": "string" } },
+                    "copied": { "type": "integer", "minimum": 0 },
+                    "project": project_summary_schema()
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "ui.select_all_media".into(),
+            title: "Select All Media".into(),
+            description: "Selects all visible media items in the current bin.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "ui.copy_media".into(),
+            title: "Copy Media".into(),
+            description: "Copies selected media items to the Media clipboard.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "ui.cut_media".into(),
+            title: "Cut Media".into(),
+            description: "Cuts selected media items to move into another bin on paste.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "ui.paste_media".into(),
+            title: "Paste Media".into(),
+            description: "Pastes copied or cut media items into the currently open bin.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Ui,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "ui.delete_media".into(),
+            title: "Delete Media".into(),
+            description: "Removes selected media items from the project without deleting source files on disk.".into(),
+            category: "Edit".into(),
+            scope: CommandScope::Ui,
+            undoable: true,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
             id: "media.set_label".into(),
             title: "Set Media Label".into(),
             description: "Assigns a colour label to one or more media items.".into(),
@@ -1258,6 +1334,202 @@ pub fn command_descriptors() -> Vec<CommandDescriptor> {
             result_schema: project_summary_schema(),
         },
         CommandDescriptor {
+            id: "viewer.load".into(),
+            title: "Load Media in Viewer".into(),
+            description: "Loads a project media item or file path into the viewer for playback and inspection.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "media_id": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.status".into(),
+            title: "Viewer Status".into(),
+            description: "Returns active viewer state, playback resolution, and frame cache stats.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["viewer", "playback_resolution", "frame_cache"],
+                "properties": {
+                    "viewer": { "type": "object" },
+                    "playback_resolution": { "type": "string", "enum": ["full", "half", "quarter"] },
+                    "frame_cache": { "type": "object" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "viewer.play".into(),
+            title: "Play".into(),
+            description: "Starts forward playback in the viewer.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.pause".into(),
+            title: "Pause".into(),
+            description: "Pauses viewer playback.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.play_pause".into(),
+            title: "Play / Pause".into(),
+            description: "Toggles playback in the viewer.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.shuttle".into(),
+            title: "Shuttle Playback".into(),
+            description: "Controls JKL shuttle speed (reverse, stop, forward).".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": { "type": "string", "enum": ["reverse", "stop", "forward"] }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.seek".into(),
+            title: "Seek Viewer".into(),
+            description: "Moves the viewer playhead to an exact integer frame or tick.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "frame": { "type": "integer", "minimum": 0 },
+                    "tick": { "type": "integer", "minimum": 0 }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.step".into(),
+            title: "Step Frame".into(),
+            description: "Steps the viewer forward or backward by an exact number of frames (CFR and VFR).".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["frames"],
+                "additionalProperties": false,
+                "properties": {
+                    "frames": { "type": "integer" }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.frame".into(),
+            title: "Decode Viewer Frame".into(),
+            description: "Decodes and colour-converts a frame through the shared render path and bounded cache.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "frame": { "type": "integer", "minimum": 0 },
+                    "tick": { "type": "integer", "minimum": 0 },
+                    "resolution": { "type": "string", "enum": ["full", "half", "quarter"] }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["frame_index", "pts_ticks", "width", "height", "color_matrix", "color_range", "cached", "byte_len", "checksum_fnv1a"],
+                "properties": {
+                    "frame_index": { "type": "integer" },
+                    "pts_ticks": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "color_matrix": { "type": "string" },
+                    "color_range": { "type": "string" },
+                    "cached": { "type": "boolean" },
+                    "byte_len": { "type": "integer" },
+                    "checksum_fnv1a": { "type": "string" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "viewer.set_zoom".into(),
+            title: "Set Viewer Zoom".into(),
+            description: "Switches viewer framing between fit-to-view and an explicit zoom factor.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({
+                "type": "object",
+                "required": ["mode"],
+                "additionalProperties": false,
+                "properties": {
+                    "mode": { "type": "string", "enum": ["fit", "zoom"] },
+                    "factor": { "type": "number", "minimum": 0.1, "maximum": 8.0 }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.toggle_fullscreen".into(),
+            title: "Toggle Fullscreen".into(),
+            description: "Toggles fullscreen mode for the editor viewer.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.cache_stats".into(),
+            title: "Frame Cache Stats".into(),
+            description: "Returns decoded frame cache usage, limit, hits, misses, and evictions.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
+            id: "viewer.cache_clear".into(),
+            title: "Clear Frame Cache".into(),
+            description: "Clears all decoded frames from memory.".into(),
+            category: "Viewer".into(),
+            scope: CommandScope::Headless,
+            undoable: false,
+            params_schema: json!({ "type": "object", "additionalProperties": false }),
+            result_schema: json!({ "type": "object" }),
+        },
+        CommandDescriptor {
             id: "ui.about".into(),
             title: "About Kiri".into(),
             description: "Shows version, licence, and project schema information.".into(),
@@ -1315,7 +1587,8 @@ fn settings_schema() -> serde_json::Value {
             "autosave_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 },
             "autosave_versions_to_keep": { "type": "integer", "minimum": 1, "maximum": 50 },
             "recent_projects": { "type": "array", "items": { "type": "string" } },
-            "thumbnail_cache_mb": { "type": "integer", "minimum": 16, "maximum": 4096 }
+            "thumbnail_cache_mb": { "type": "integer", "minimum": 16, "maximum": 4096 },
+            "playback_resolution": { "type": "string", "enum": ["full", "half", "quarter"] }
         }
     })
 }

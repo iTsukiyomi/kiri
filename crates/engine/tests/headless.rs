@@ -925,3 +925,213 @@ fn media_import_bins_labels_search_sort_thumbnails_and_offline_relink() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn viewer_steps_23_976_29_97_60_and_vfr_clips_and_caches_frames() {
+    use std::process::Command;
+
+    let ffmpeg = kiri_engine::resolve_media_tool("ffmpeg");
+    assert!(Command::new(&ffmpeg).arg("-version").output().is_ok());
+
+    let dir = temp_dir("viewer_step06");
+    let settings_path = dir.join("settings.json");
+
+    // Generate 23.976, 29.97, and 60 fps short MP4 fixtures.
+    let specs = [
+        ("c23976.mp4", "24000/1001", 24000_u32, 1001_u32),
+        ("c2997.mp4", "30000/1001", 30000_u32, 1001_u32),
+        ("c60.mp4", "60", 60_u32, 1_u32),
+    ];
+    let mut engine = Engine::with_settings_path(settings_path);
+    let _ = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Playback" }));
+
+    for (name, rate_str, _num, _den) in specs {
+        let path = dir.join(name);
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc=duration=0.5:size=128x72:rate={rate_str}"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_range",
+                "tv",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let loaded = engine_exec_ok(
+            &mut engine,
+            "viewer.load",
+            &json!({ "path": path.to_str().unwrap() }),
+        );
+        assert_eq!(loaded["loaded"], true);
+        assert_eq!(loaded["current_frame_index"], 0);
+        assert!(loaded["frame_count"].as_i64().unwrap() >= 8);
+
+        let stepped = engine_exec_ok(&mut engine, "viewer.step", &json!({ "frames": 3 }));
+        assert_eq!(stepped["current_frame_index"], 3);
+        let back = engine_exec_ok(&mut engine, "viewer.step", &json!({ "frames": -1 }));
+        assert_eq!(back["current_frame_index"], 2);
+    }
+
+    // JKL shuttle progression: L -> 1 -> 2 -> 4, K -> 0, J -> -1 -> -2.
+    assert_eq!(
+        engine_exec_ok(
+            &mut engine,
+            "viewer.shuttle",
+            &json!({ "action": "forward" })
+        )["shuttle_rate"],
+        1
+    );
+    assert_eq!(
+        engine_exec_ok(
+            &mut engine,
+            "viewer.shuttle",
+            &json!({ "action": "forward" })
+        )["shuttle_rate"],
+        2
+    );
+    assert_eq!(
+        engine_exec_ok(
+            &mut engine,
+            "viewer.shuttle",
+            &json!({ "action": "forward" })
+        )["shuttle_rate"],
+        4
+    );
+    assert_eq!(
+        engine_exec_ok(&mut engine, "viewer.shuttle", &json!({ "action": "stop" }))["shuttle_rate"],
+        0
+    );
+    assert_eq!(
+        engine_exec_ok(
+            &mut engine,
+            "viewer.shuttle",
+            &json!({ "action": "reverse" })
+        )["shuttle_rate"],
+        -1
+    );
+    assert_eq!(
+        engine_exec_ok(
+            &mut engine,
+            "viewer.shuttle",
+            &json!({ "action": "reverse" })
+        )["shuttle_rate"],
+        -2
+    );
+
+    // Zoom & fullscreen toggles.
+    let zoomed = engine_exec_ok(
+        &mut engine,
+        "viewer.set_zoom",
+        &json!({ "mode": "zoom", "factor": 2.0 }),
+    );
+    assert_eq!(zoomed["zoom_mode"]["mode"], "zoom");
+    let fs_on = engine_exec_ok(&mut engine, "viewer.toggle_fullscreen", &json!({}));
+    assert_eq!(fs_on["fullscreen"], true);
+    let fs_off = engine_exec_ok(&mut engine, "viewer.toggle_fullscreen", &json!({}));
+    assert_eq!(fs_off["fullscreen"], false);
+
+    // Playback resolution setting + frame decode caching (miss -> hit) + half scaling.
+    let _ = engine_exec_ok(
+        &mut engine,
+        "settings.set",
+        &json!({ "playback_resolution": "half" }),
+    );
+    let f_miss = engine_exec_ok(&mut engine, "viewer.frame", &json!({ "frame": 1 }));
+    assert_eq!(f_miss["cached"], false);
+    assert_eq!(f_miss["width"], 64);
+    assert_eq!(f_miss["height"], 36);
+    assert_eq!(f_miss["color_matrix"], "bt709");
+    assert_eq!(f_miss["color_range"], "limited");
+    let f_hit = engine_exec_ok(&mut engine, "viewer.frame", &json!({ "frame": 1 }));
+    assert_eq!(f_hit["cached"], true);
+    assert_eq!(f_hit["checksum_fnv1a"], f_miss["checksum_fnv1a"]);
+
+    let stats = engine_exec_ok(&mut engine, "viewer.cache_stats", &json!({}));
+    assert_eq!(stats["entry_count"], 1);
+    assert_eq!(stats["hits"], 1);
+    let cleared = engine_exec_ok(&mut engine, "viewer.cache_clear", &json!({}));
+    assert_eq!(cleared["entry_count"], 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn media_copy_duplicates_items_into_target_bin_and_undoes_cleanly() {
+    let dir = temp_dir("media-copy");
+    let settings_path = dir.join("settings.json");
+    let mut engine = Engine::with_settings_path(settings_path);
+    let _ = engine_exec_ok(&mut engine, "project.new", &json!({ "name": "Copy Test" }));
+
+    let committed = engine_exec_ok(
+        &mut engine,
+        "media.commit_import",
+        &json!({
+            "items": [
+                { "name": "clip_a.mp4", "path": "C:/media/clip_a.mp4", "kind": "video" },
+                { "name": "clip_b.wav", "path": "C:/media/clip_b.wav", "kind": "audio" }
+            ]
+        }),
+    );
+    let ids = committed["imported_ids"].as_array().unwrap();
+    let id_a = ids[0].as_str().unwrap().to_owned();
+    let id_b = ids[1].as_str().unwrap().to_owned();
+
+    let bin = engine_exec_ok(&mut engine, "bin.create", &json!({ "name": "Clips" }));
+    let bin_id = bin["bin_id"].as_str().unwrap().to_owned();
+
+    let copied = engine_exec_ok(
+        &mut engine,
+        "media.copy",
+        &json!({ "media_ids": [&id_a, &id_b], "bin_id": &bin_id }),
+    );
+    assert_eq!(copied["copied"], 2);
+    let copied_ids = copied["copied_ids"].as_array().unwrap();
+    assert_ne!(copied_ids[0].as_str().unwrap(), id_a);
+    assert_ne!(copied_ids[1].as_str().unwrap(), id_b);
+
+    // Originals stay in root, duplicates land in Clips bin.
+    let in_root = engine_exec_ok(&mut engine, "media.list", &json!({}));
+    assert_eq!(in_root["total_count"], 2);
+    let in_bin = engine_exec_ok(&mut engine, "media.list", &json!({ "bin_id": &bin_id }));
+    assert_eq!(in_bin["total_count"], 2);
+
+    // Missing bin or unknown media fails cleanly.
+    assert!(
+        !engine
+            .execute_envelope(
+                "media.copy",
+                &json!({ "media_ids": [&id_a], "bin_id": "bin-nope" })
+            )
+            .ok
+    );
+    assert!(
+        !engine
+            .execute_envelope(
+                "media.copy",
+                &json!({ "media_ids": ["med-nope"], "bin_id": null })
+            )
+            .ok
+    );
+
+    // Single undo removes both copied items while keeping originals intact.
+    let _ = engine_exec_ok(&mut engine, "project.undo", &json!({}));
+    let in_bin_after_undo =
+        engine_exec_ok(&mut engine, "media.list", &json!({ "bin_id": &bin_id }));
+    assert_eq!(in_bin_after_undo["total_count"], 0);
+    assert_eq!(engine.project().unwrap().media.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}

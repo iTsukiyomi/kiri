@@ -63,6 +63,18 @@ pub enum Icon {
     Trash,
     /// New bin (folder with plus) glyph.
     BinAdd,
+    /// Play triangle glyph.
+    Play,
+    /// Pause twin-bars glyph.
+    Pause,
+    /// Step backward one frame glyph.
+    StepBack,
+    /// Step forward one frame glyph.
+    StepForward,
+    /// Enter fullscreen corners glyph.
+    Fullscreen,
+    /// Exit fullscreen inward corners glyph.
+    ExitFullscreen,
 }
 
 /// Draws `icon` inside `rect` using crisp geometric strokes in `color`.
@@ -311,6 +323,46 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.50, 0.48), p(0.50, 0.70)], stroke);
             painter.line_segment([p(0.39, 0.59), p(0.61, 0.59)], stroke);
         }
+        Icon::Play => {
+            let tri = vec![p(0.28, 0.18), p(0.80, 0.50), p(0.28, 0.82)];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            let left = Rect::from_min_max(p(0.24, 0.20), p(0.42, 0.80));
+            let right = Rect::from_min_max(p(0.58, 0.20), p(0.76, 0.80));
+            painter.rect_filled(left, CornerRadius::same(1), color);
+            painter.rect_filled(right, CornerRadius::same(1), color);
+        }
+        Icon::StepBack => {
+            painter.line_segment([p(0.24, 0.22), p(0.24, 0.78)], stroke);
+            let tri = vec![p(0.76, 0.22), p(0.36, 0.50), p(0.76, 0.78)];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::StepForward => {
+            let tri = vec![p(0.24, 0.22), p(0.64, 0.50), p(0.24, 0.78)];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+            painter.line_segment([p(0.76, 0.22), p(0.76, 0.78)], stroke);
+        }
+        Icon::Fullscreen => {
+            painter.line_segment([p(0.16, 0.36), p(0.16, 0.16)], stroke);
+            painter.line_segment([p(0.16, 0.16), p(0.36, 0.16)], stroke);
+            painter.line_segment([p(0.64, 0.16), p(0.84, 0.16)], stroke);
+            painter.line_segment([p(0.84, 0.16), p(0.84, 0.36)], stroke);
+            painter.line_segment([p(0.84, 0.64), p(0.84, 0.84)], stroke);
+            painter.line_segment([p(0.84, 0.84), p(0.64, 0.84)], stroke);
+            painter.line_segment([p(0.36, 0.84), p(0.16, 0.84)], stroke);
+            painter.line_segment([p(0.16, 0.84), p(0.16, 0.64)], stroke);
+        }
+        Icon::ExitFullscreen => {
+            painter.line_segment([p(0.36, 0.16), p(0.36, 0.36)], stroke);
+            painter.line_segment([p(0.36, 0.36), p(0.16, 0.36)], stroke);
+            painter.line_segment([p(0.64, 0.16), p(0.64, 0.36)], stroke);
+            painter.line_segment([p(0.64, 0.36), p(0.84, 0.36)], stroke);
+            painter.line_segment([p(0.84, 0.64), p(0.64, 0.64)], stroke);
+            painter.line_segment([p(0.64, 0.64), p(0.64, 0.84)], stroke);
+            painter.line_segment([p(0.16, 0.64), p(0.36, 0.64)], stroke);
+            painter.line_segment([p(0.36, 0.64), p(0.36, 0.84)], stroke);
+        }
     }
 }
 
@@ -361,6 +413,12 @@ mod tests {
             Icon::Offline,
             Icon::Trash,
             Icon::BinAdd,
+            Icon::Play,
+            Icon::Pause,
+            Icon::StepBack,
+            Icon::StepForward,
+            Icon::Fullscreen,
+            Icon::ExitFullscreen,
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in all {

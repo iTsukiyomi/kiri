@@ -163,6 +163,150 @@ pub enum MediaViewMode {
     Grid,
 }
 
+/// Video YCbCr colour matrix standard used for accurate RGB conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMatrix {
+    /// ITU-R BT.601 (standard definition).
+    Bt601,
+    /// ITU-R BT.709 (high definition default).
+    #[default]
+    Bt709,
+    /// ITU-R BT.2020 (UHD / HDR).
+    Bt2020,
+}
+
+impl ColorMatrix {
+    /// Concise display badge label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Bt601 => "BT.601",
+            Self::Bt709 => "BT.709",
+            Self::Bt2020 => "BT.2020",
+        }
+    }
+
+    /// Shader uniform ID (`0` = BT.601, `1` = BT.709, `2` = BT.2020).
+    #[must_use]
+    pub const fn uniform_id(self) -> u32 {
+        match self {
+            Self::Bt601 => 0,
+            Self::Bt709 => 1,
+            Self::Bt2020 => 2,
+        }
+    }
+}
+
+/// Video sample value range (limited/TV studio swing vs full/PC swing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorRange {
+    /// Studio / TV range (`Y: 16..235`, `Cb/Cr: 16..240`).
+    #[default]
+    Limited,
+    /// Full / PC range (`0..255`).
+    Full,
+}
+
+impl ColorRange {
+    /// Concise badge suffix.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Limited => "TV",
+            Self::Full => "PC",
+        }
+    }
+
+    /// Shader uniform ID (`0` = Limited/TV, `1` = Full/PC).
+    #[must_use]
+    pub const fn uniform_id(self) -> u32 {
+        match self {
+            Self::Limited => 0,
+            Self::Full => 1,
+        }
+    }
+}
+
+/// Playback decode resolution divisor setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackResolution {
+    #[default]
+    Full,
+    Half,
+    Quarter,
+}
+
+impl PlaybackResolution {
+    /// All supported resolutions in display order.
+    pub const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
+
+    /// Integer scale divisor (`1`, `2`, or `4`).
+    #[must_use]
+    pub const fn divisor(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+
+    /// Human-readable label for Settings and viewer controls.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::Half => "Half",
+            Self::Quarter => "Quarter",
+        }
+    }
+
+    /// Scales source dimensions cleanly to positive even integers (suitable for `yuv420p`).
+    #[must_use]
+    pub fn scaled_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        let div = self.divisor();
+        let sw = (width / div).max(2);
+        let sh = (height / div).max(2);
+        let even_w = if sw % 2 == 0 {
+            sw
+        } else {
+            sw.saturating_add(1)
+        };
+        let even_h = if sh % 2 == 0 {
+            sh
+        } else {
+            sh.saturating_add(1)
+        };
+        (even_w, even_h)
+    }
+}
+
+/// Viewer zoom framing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ViewerZoomMode {
+    #[default]
+    Fit,
+    Zoom {
+        factor: f32,
+    },
+}
+
+impl ViewerZoomMode {
+    /// Clamps explicit zoom factors to `[0.1, 8.0]`.
+    #[must_use]
+    pub fn zoom(factor: f32) -> Self {
+        let safe = if factor.is_finite() {
+            factor.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        Self::Zoom { factor: safe }
+    }
+}
+
 /// Probed technical metadata attached to a [`MediaItem`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MediaMetadata {
@@ -221,6 +365,10 @@ pub struct MediaMetadata {
     pub sequence_frame_count: Option<u32>,
     #[serde(default)]
     pub sequence_missing_frames: u32,
+    #[serde(default)]
+    pub color_matrix: Option<ColorMatrix>,
+    #[serde(default)]
+    pub color_range: Option<ColorRange>,
 }
 
 impl MediaMetadata {

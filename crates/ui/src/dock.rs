@@ -7,6 +7,7 @@ use egui_tiles::{
 };
 use kiri_engine::{
     FrameRate, HistorySnapshot, LayoutAxis, LayoutNode, MediaBin, MediaId, MediaItem, PanelId,
+    PlaybackResolution, ViewerState,
 };
 
 use crate::history_panel::{HistoryPanelAction, draw_history_panel};
@@ -17,6 +18,7 @@ use crate::theme::{
     FONT_SIZE_BODY, FONT_SIZE_SMALL, RADIUS_MEDIUM, SPACE_0_5, SPACE_2, TAB_BAR_HEIGHT,
     ThemeTokens, WORKSPACE_GUTTER,
 };
+use crate::viewer_panel::{ViewerPanelAction, ViewerPanelState, draw_viewer_panel};
 
 /// Stable widget ID for the Kiri workspace dock tree.
 #[must_use]
@@ -176,8 +178,12 @@ pub struct KiriTileBehavior<'a> {
     pub media_bins: &'a [MediaBin],
     pub project_rate: FrameRate,
     pub media_state: Option<&'a mut MediaPanelState>,
+    pub viewer_state: Option<&'a ViewerState>,
+    pub viewer_panel_state: Option<&'a mut ViewerPanelState>,
+    pub playback_resolution: PlaybackResolution,
     pub history_action: HistoryPanelAction,
     pub media_action: MediaPanelAction,
+    pub viewer_action: ViewerPanelAction,
     pub thumb_requests: Vec<MediaId>,
     pub layout_edited: bool,
 }
@@ -193,8 +199,12 @@ impl<'a> KiriTileBehavior<'a> {
             media_bins: &[],
             project_rate: FrameRate::FPS_30,
             media_state: None,
+            viewer_state: None,
+            viewer_panel_state: None,
+            playback_resolution: PlaybackResolution::Full,
             history_action: HistoryPanelAction::None,
             media_action: MediaPanelAction::None,
+            viewer_action: ViewerPanelAction::None,
             thumb_requests: Vec::new(),
             layout_edited: false,
         }
@@ -432,7 +442,23 @@ impl Behavior<PanelId> for KiriTileBehavior<'_> {
                 );
             }
             PanelId::Viewer => {
-                self.draw_viewer_stage(ui, full_rect);
+                if let (Some(viewer), Some(vstate)) =
+                    (self.viewer_state, self.viewer_panel_state.as_deref_mut())
+                {
+                    let action = draw_viewer_panel(
+                        ui,
+                        full_rect,
+                        vstate,
+                        viewer,
+                        self.playback_resolution,
+                        self.tokens,
+                    );
+                    if !matches!(action, ViewerPanelAction::None) {
+                        self.viewer_action = action;
+                    }
+                } else {
+                    self.draw_viewer_stage(ui, full_rect);
+                }
             }
         }
         UiResponse::None

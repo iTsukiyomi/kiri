@@ -21,7 +21,13 @@ pub fn draw_media_inspector(
     tokens: &ThemeTokens,
 ) -> MediaPanelAction {
     let mut action = MediaPanelAction::None;
-    let inner = rect.shrink2(Vec2::new(SPACE_1_5, SPACE_1));
+    let inner = Rect::from_min_max(
+        egui::pos2(rect.left() + SPACE_1_5, rect.top() + 12.0),
+        egui::pos2(
+            rect.right() - SPACE_1_5,
+            (rect.bottom() - 12.0).max(rect.top() + 40.0),
+        ),
+    );
 
     ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
         egui::ScrollArea::vertical()
@@ -141,19 +147,30 @@ pub fn draw_media_inspector(
                         meta_row(ui, "Duration", &tc, tokens);
                     }
                 }
+                let is_image = matches!(
+                    item.kind,
+                    kiri_engine::MediaKind::Image | kiri_engine::MediaKind::ImageSequence
+                );
                 if let Some(c) = &item.metadata.container {
+                    let row_name = if is_image { "Format" } else { "Container" };
                     meta_row(
                         ui,
-                        "Container",
-                        &format_container_label(c, &item.path),
+                        row_name,
+                        &format_container_label(c, &item.path, is_image),
                         tokens,
                     );
                 }
-                if let Some(vc) = &item.metadata.video_codec {
+                if !is_image && let Some(vc) = &item.metadata.video_codec {
                     meta_row(ui, "Video codec", vc, tokens);
                 }
                 if let Some(pf) = &item.metadata.pixel_format {
-                    meta_row(ui, "Pixel format", pf, tokens);
+                    meta_row_with_tip(
+                        ui,
+                        "Pixel format",
+                        &format_pixel_format_label(pf),
+                        &format!("Raw pixel format: {pf}"),
+                        tokens,
+                    );
                 }
                 if let Some(ac) = &item.metadata.audio_codec {
                     meta_row(ui, "Audio codec", ac, tokens);
@@ -300,7 +317,7 @@ pub fn draw_media_inspector(
                         .on_hover_text(&item.path);
                     });
 
-                ui.add_space(SPACE_1);
+                ui.add_space(14.0);
             });
     });
 
@@ -325,6 +342,16 @@ fn section_divider(ui: &mut egui::Ui, label: &str, tokens: &ThemeTokens) {
 }
 
 fn meta_row(ui: &mut egui::Ui, label: &str, value: &str, tokens: &ThemeTokens) {
+    meta_row_with_tip(ui, label, value, "", tokens);
+}
+
+fn meta_row_with_tip(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    tooltip: &str,
+    tokens: &ThemeTokens,
+) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(label)
@@ -332,27 +359,64 @@ fn meta_row(ui: &mut egui::Ui, label: &str, value: &str, tokens: &ThemeTokens) {
                 .color(tokens.text_muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
+            let resp = ui.label(
                 RichText::new(value)
                     .size(FONT_SIZE_SMALL)
                     .monospace()
                     .color(tokens.text_primary),
             );
+            if !tooltip.is_empty() {
+                resp.on_hover_text(tooltip);
+            }
         });
     });
 }
 
-fn format_container_label(raw: &str, path: &str) -> String {
+fn format_container_label(raw: &str, path: &str, is_image: bool) -> String {
     if let Some(ext) = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_uppercase)
+        .map(str::to_ascii_lowercase)
         && !ext.is_empty()
-        && raw.to_ascii_lowercase().contains(&ext.to_ascii_lowercase())
     {
-        return ext;
+        if is_image {
+            return match ext.as_str() {
+                "jpg" | "jpeg" => "JPEG".to_owned(),
+                "tif" | "tiff" => "TIFF".to_owned(),
+                other => other.to_ascii_uppercase(),
+            };
+        }
+        if raw.to_ascii_lowercase().contains(&ext) {
+            return ext.to_ascii_uppercase();
+        }
+    }
+    if raw.eq_ignore_ascii_case("image2") {
+        return "Image".to_owned();
     }
     raw.split(',').next().unwrap_or(raw).to_ascii_uppercase()
+}
+
+fn format_pixel_format_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yuv420p" => "YUV 4:2:0".to_owned(),
+        "yuvj420p" => "YUV 4:2:0 (full)".to_owned(),
+        "yuv422p" => "YUV 4:2:2".to_owned(),
+        "yuvj422p" => "YUV 4:2:2 (full)".to_owned(),
+        "yuv444p" => "YUV 4:4:4".to_owned(),
+        "yuvj444p" => "YUV 4:4:4 (full)".to_owned(),
+        "yuv420p10le" => "YUV 4:2:0 10-bit".to_owned(),
+        "yuv422p10le" => "YUV 4:2:2 10-bit".to_owned(),
+        "yuv444p10le" => "YUV 4:4:4 10-bit".to_owned(),
+        "nv12" => "NV12 (4:2:0)".to_owned(),
+        "nv21" => "NV21 (4:2:0)".to_owned(),
+        "rgb24" => "RGB 8-bit".to_owned(),
+        "rgba" | "rgba32" => "RGBA 8-bit".to_owned(),
+        "bgr24" => "BGR 8-bit".to_owned(),
+        "bgra" => "BGRA 8-bit".to_owned(),
+        "gray" | "gray8" => "Grayscale 8-bit".to_owned(),
+        "gray16le" | "gray16be" => "Grayscale 16-bit".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -368,5 +432,23 @@ fn format_file_size(bytes: u64) -> String {
         format!("{:.0} KB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_image_container_and_pixel_format_human_readably() {
+        assert_eq!(format_container_label("image2", "goku.jpg", true), "JPEG");
+        assert_eq!(format_container_label("png_pipe", "shot.png", true), "PNG");
+        assert_eq!(
+            format_container_label("mov,mp4,m4a", "clip.mp4", false),
+            "MP4"
+        );
+        assert_eq!(format_pixel_format_label("yuvj444p"), "YUV 4:4:4 (full)");
+        assert_eq!(format_pixel_format_label("yuv420p"), "YUV 4:2:0");
+        assert_eq!(format_pixel_format_label("rgb24"), "RGB 8-bit");
     }
 }

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use egui::{
     Area, CentralPanel, ColorImage, CornerRadius, Frame, Key, Margin, Modifiers, Order, Panel,
@@ -11,9 +12,10 @@ use egui::{
 };
 use egui_tiles::{Behavior, Container, Tile, Tree};
 use kiri_engine::{
-    AppInfo, BinId, Engine, ImportJobEvent, ImportJobHandle, MediaId, PanelId, ProbedImportItem,
-    ThemeMode, ThumbnailEvent, ThumbnailJob, ThumbnailRequest, ThumbnailWorker, now_epoch_ms,
-    spawn_import_job,
+    AppInfo, BinId, DecodeRequest, DecodedFrame, DecodedPixelFormat, Engine, FfmpegCliDecoder,
+    FrameCacheKey, FrameDecoder, ImportJobEvent, ImportJobHandle, MediaId, MediaKind, PanelId,
+    ProbedImportItem, ThemeMode, ThumbnailEvent, ThumbnailJob, ThumbnailRequest, ThumbnailWorker,
+    Tick, VideoStreamReader, ViewerZoomMode, now_epoch_ms, spawn_import_job, yuv420p_to_rgba8,
 };
 use serde_json::json;
 
@@ -21,7 +23,7 @@ use crate::command_palette::{CommandPaletteState, build_palette_items, draw_comm
 use crate::dock::{KiriTileBehavior, layout_to_tree, paint_island_borders, tree_to_layout};
 use crate::history_panel::HistoryPanelAction;
 use crate::icons::{Icon, icon_widget};
-use crate::media_panel::{MediaPanelAction, MediaPanelState};
+use crate::media_panel::{MediaClipboardMode, MediaPanelAction, MediaPanelState};
 use crate::project_dialogs::{NewProjectDialogState, draw_new_project_dialog};
 use crate::settings_window::{SettingsCategory, SettingsWindowState, draw_settings_window};
 use crate::shortcuts::{format_binding, match_and_consume_shortcut};
@@ -31,6 +33,8 @@ use crate::theme::{
     dialog_frame, draw_dialog_header, menu_bar_pill, menu_divider, menu_popup_frame,
     menu_row_button_enabled, resolve_is_dark,
 };
+use crate::viewer_gpu::{GpuYuvFrame, init_viewer_gpu};
+use crate::viewer_panel::{ViewerPanelAction, ViewerPanelState, draw_viewer_panel};
 use crate::welcome::{WelcomeAction, draw_welcome_screen};
 
 /// Top menu bar menus.
@@ -58,6 +62,19 @@ enum FilePickerResult {
     Failed(String),
 }
 
+/// Request delivered to the background frame decoder worker.
+struct PendingDecode {
+    request: DecodeRequest,
+    resolution_divisor: u32,
+}
+
+/// Result returned from the background frame decoder worker.
+struct DecodeWorkerResult {
+    frame_index: i64,
+    resolution_divisor: u32,
+    outcome: Result<DecodedFrame, String>,
+}
+
 /// Native desktop shell state. All commands, settings, history, and layout go through [`Engine`].
 pub struct KiriApp {
     engine: Engine,
@@ -70,6 +87,11 @@ pub struct KiriApp {
     command_palette: CommandPaletteState,
     new_project_dialog: NewProjectDialogState,
     media_state: MediaPanelState,
+    viewer_state: ViewerPanelState,
+    decode_tx: Option<Sender<PendingDecode>>,
+    decode_rx: Option<Receiver<DecodeWorkerResult>>,
+    last_playback_tick_time: Option<Instant>,
+    playback_tick_pos: f64,
     import_job: Option<ImportJobHandle>,
     import_target_bin: Option<BinId>,
     import_pending_commits: Vec<ProbedImportItem>,
@@ -83,9 +105,25 @@ pub struct KiriApp {
 }
 
 impl KiriApp {
-    /// Creates a new Kiri UI shell attached to the given [`Engine`].
+    /// Creates a new Kiri UI shell attached to the given [`Engine`] (no wgpu shader setup).
     #[must_use]
     pub fn new(ctx: &egui::Context, engine: Engine) -> Self {
+        Self::new_with_wgpu(ctx, None, engine)
+    }
+
+    /// Creates a new Kiri UI shell with optional `wgpu` render state for GPU YUV->RGB video display.
+    #[must_use]
+    pub fn new_with_wgpu(
+        ctx: &egui::Context,
+        wgpu_render_state: Option<&eframe::egui_wgpu::RenderState>,
+        engine: Engine,
+    ) -> Self {
+        let has_wgpu = if let Some(rs) = wgpu_render_state {
+            init_viewer_gpu(rs);
+            true
+        } else {
+            false
+        };
         let settings = engine.settings().clone();
         let is_dark = resolve_is_dark(settings.theme, ctx.system_theme());
         let tokens =
@@ -103,6 +141,14 @@ impl KiriApp {
             command_palette: CommandPaletteState::default(),
             new_project_dialog: NewProjectDialogState::default(),
             media_state: MediaPanelState::default(),
+            viewer_state: ViewerPanelState {
+                has_wgpu,
+                ..ViewerPanelState::default()
+            },
+            decode_tx: None,
+            decode_rx: None,
+            last_playback_tick_time: None,
+            playback_tick_pos: 0.0,
             import_job: None,
             import_target_bin: None,
             import_pending_commits: Vec::new(),
@@ -154,8 +200,66 @@ impl KiriApp {
             "ui.welcome" | "project.close" => {
                 self.cancel_import_job();
                 self.media_state.reset_for_project();
+                self.viewer_state.reset_frame();
                 let _ = self.engine.execute_envelope("project.close", &json!({}));
                 self.status_error = None;
+            }
+            "viewer.play_pause" | "viewer.play" | "viewer.pause" => {
+                let resp = self.engine.execute_envelope(command_id, &json!({}));
+                if resp.ok {
+                    self.playback_tick_pos = self.engine.viewer_state().current_tick as f64;
+                    self.last_playback_tick_time = if self.engine.viewer_state().playing {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                }
+            }
+            "viewer.shuttle_reverse" | "viewer.shuttle_stop" | "viewer.shuttle_forward" => {
+                let action = match command_id {
+                    "viewer.shuttle_reverse" => "reverse",
+                    "viewer.shuttle_forward" => "forward",
+                    _ => "stop",
+                };
+                let resp = self
+                    .engine
+                    .execute_envelope("viewer.shuttle", &json!({ "action": action }));
+                if resp.ok {
+                    self.playback_tick_pos = self.engine.viewer_state().current_tick as f64;
+                    self.last_playback_tick_time = if self.engine.viewer_state().playing {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                }
+            }
+            "viewer.step_back" | "viewer.step_forward" => {
+                let delta = if command_id == "viewer.step_forward" {
+                    1
+                } else {
+                    -1
+                };
+                let resp = self
+                    .engine
+                    .execute_envelope("viewer.step", &json!({ "frames": delta }));
+                if resp.ok {
+                    self.last_playback_tick_time = None;
+                    self.request_active_viewer_frame(ctx);
+                }
+            }
+            "viewer.toggle_fullscreen" => {
+                let resp = self
+                    .engine
+                    .execute_envelope("viewer.toggle_fullscreen", &json!({}));
+                if resp.ok {
+                    let fs = self.engine.viewer_state().fullscreen;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fs));
+                }
+            }
+            "viewer.zoom_fit" => {
+                let _ = self
+                    .engine
+                    .execute_envelope("viewer.set_zoom", &json!({ "mode": "fit" }));
             }
             "ui.import_media" => {
                 if self.engine.project().is_none() {
@@ -168,6 +272,60 @@ impl KiriApp {
                     return;
                 }
                 self.spawn_file_picker(ctx, FilePickerKind::ImportFolder);
+            }
+            "ui.select_all_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                let visible = self.media_state.visible_media_ids.clone();
+                self.media_state.select_all_visible(&visible);
+                if !self.engine.viewer_state().loaded
+                    && let Some(first) = self.media_state.selected_media_id.clone()
+                {
+                    self.load_media_in_viewer(ctx, &first);
+                }
+            }
+            "ui.copy_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                let _ = self.media_state.stage_clipboard(MediaClipboardMode::Copy);
+            }
+            "ui.cut_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                let _ = self.media_state.stage_clipboard(MediaClipboardMode::Cut);
+            }
+            "ui.paste_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                let target_bin = self.media_state.active_bin_id.clone();
+                self.paste_media_into_bin(target_bin);
+            }
+            "ui.delete_media" => {
+                if self.engine.project().is_none() {
+                    return;
+                }
+                let selected = self
+                    .media_state
+                    .selected_ids_ordered(&self.media_state.visible_media_ids);
+                if selected.is_empty() {
+                    return;
+                }
+                let ids: Vec<&str> = selected.iter().map(MediaId::as_str).collect();
+                let resp = self
+                    .engine
+                    .execute_envelope("media.remove", &json!({ "media_ids": ids }));
+                if resp.ok {
+                    for id in &selected {
+                        self.media_state.invalidate_media(id);
+                    }
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not delete media", resp.error);
+                }
             }
             "media.cache_clear" => {
                 let resp = self
@@ -1101,6 +1259,87 @@ impl KiriApp {
                         {
                             invoked_command = Some("project.redo");
                         }
+
+                        menu_divider(ui, &self.tokens);
+
+                        let has_sel = has_project && self.media_state.has_selection();
+                        let has_clip = has_project && self.media_state.has_clipboard();
+                        let has_vis = has_project && !self.media_state.visible_media_ids.is_empty();
+
+                        let cut_sc = self.shortcut_label(&ctx, "ui.cut_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            None,
+                            "Cut",
+                            cut_sc.as_deref(),
+                            has_sel,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_sel
+                        {
+                            invoked_command = Some("ui.cut_media");
+                        }
+
+                        let copy_sc = self.shortcut_label(&ctx, "ui.copy_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            None,
+                            "Copy",
+                            copy_sc.as_deref(),
+                            has_sel,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_sel
+                        {
+                            invoked_command = Some("ui.copy_media");
+                        }
+
+                        let paste_sc = self.shortcut_label(&ctx, "ui.paste_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            None,
+                            "Paste",
+                            paste_sc.as_deref(),
+                            has_clip,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_clip
+                        {
+                            invoked_command = Some("ui.paste_media");
+                        }
+
+                        let del_sc = self.shortcut_label(&ctx, "ui.delete_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            Some(Icon::Trash),
+                            "Delete",
+                            del_sc.as_deref(),
+                            has_sel,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_sel
+                        {
+                            invoked_command = Some("ui.delete_media");
+                        }
+
+                        let sel_all_sc = self.shortcut_label(&ctx, "ui.select_all_media");
+                        if menu_row_button_enabled(
+                            ui,
+                            None,
+                            "Select All",
+                            sel_all_sc.as_deref(),
+                            has_vis,
+                            &self.tokens,
+                        )
+                        .clicked()
+                            && has_vis
+                        {
+                            invoked_command = Some("ui.select_all_media");
+                        }
                     }
                     TopMenu::View => {
                         let pal_sc = self.shortcut_label(&ctx, "ui.command_palette");
@@ -1299,8 +1538,13 @@ impl KiriApp {
             || (Vec::new(), Vec::new(), kiri_engine::FrameRate::FPS_30),
             |p| (p.media.clone(), p.bins.clone(), p.frame_rate),
         );
+        let viewer_snapshot = self.engine.viewer_state().clone();
+        let playback_res = self.engine.settings().playback_resolution;
+        let prev_selected = self.media_state.selected_media_id.clone();
+
         let mut pending_action = HistoryPanelAction::None;
         let mut pending_media_action = MediaPanelAction::None;
+        let mut pending_viewer_action = ViewerPanelAction::None;
         let mut thumb_requests = Vec::new();
         let frame = Frame::new()
             .fill(self.tokens.canvas_bg)
@@ -1311,11 +1555,26 @@ impl KiriApp {
                 bottom: WORKSPACE_GUTTER as i8,
             });
         CentralPanel::default().frame(frame).show(ui, |ui| {
+            if viewer_snapshot.fullscreen && viewer_snapshot.loaded {
+                let full_rect = ui.available_rect_before_wrap();
+                pending_viewer_action = draw_viewer_panel(
+                    ui,
+                    full_rect,
+                    &mut self.viewer_state,
+                    &viewer_snapshot,
+                    playback_res,
+                    &self.tokens,
+                );
+                return;
+            }
             let mut behavior = KiriTileBehavior::new(&self.tokens, &history);
             behavior.media_items = &media_items;
             behavior.media_bins = &media_bins;
             behavior.project_rate = project_rate;
             behavior.media_state = Some(&mut self.media_state);
+            behavior.viewer_state = Some(&viewer_snapshot);
+            behavior.viewer_panel_state = Some(&mut self.viewer_state);
+            behavior.playback_resolution = playback_res;
             self.dock_tree.ui(&mut behavior, ui);
             paint_island_borders(ui.painter(), &self.dock_tree, &self.tokens);
             if behavior.layout_edited {
@@ -1323,12 +1582,20 @@ impl KiriApp {
             }
             pending_action = behavior.history_action;
             pending_media_action = behavior.media_action;
+            pending_viewer_action = behavior.viewer_action;
             thumb_requests = behavior.thumb_requests;
         });
 
         let ctx = ui.ctx().clone();
+        // Single-clicking any item in Media immediately loads & previews it in the Viewer!
+        if self.media_state.selected_media_id != prev_selected
+            && let Some(selected_id) = self.media_state.selected_media_id.clone()
+        {
+            self.load_media_in_viewer(&ctx, &selected_id);
+        }
         self.enqueue_thumbnail_requests(&ctx, thumb_requests);
         self.handle_media_action(&ctx, pending_media_action);
+        self.handle_viewer_action(&ctx, pending_viewer_action);
 
         match pending_action {
             HistoryPanelAction::None => {}
@@ -1402,6 +1669,321 @@ impl KiriApp {
         }
     }
 
+    fn ensure_decode_worker(&mut self, ctx: &egui::Context) {
+        if self.decode_tx.is_some() {
+            return;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<PendingDecode>();
+        let (res_tx, res_rx) = mpsc::channel::<DecodeWorkerResult>();
+        let cache = self.engine.frame_cache();
+        let ctx_clone = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("kiri-frame-decode".into())
+            .spawn(move || {
+                let decoder = FfmpegCliDecoder::default();
+                let mut stream: Option<VideoStreamReader> = None;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while let Ok(first) = job_rx.recv() {
+                        // Coalesce burst scrub requests so we always decode the latest target frame.
+                        let mut latest = first;
+                        while let Ok(newer) = job_rx.try_recv() {
+                            latest = newer;
+                        }
+                        let path_str = latest.request.path.display().to_string();
+                        let key = FrameCacheKey {
+                            path: path_str.clone(),
+                            frame_index: latest.request.frame_index,
+                            resolution_divisor: latest.resolution_divisor,
+                        };
+                        let cached = cache.lock().ok().and_then(|mut c| c.get(&key));
+                        let outcome = if let Some(hit) = cached {
+                            Ok(hit)
+                        } else if latest.request.kind == MediaKind::Video {
+                            // Reuse open persistent FFmpeg pipe for smooth sequential playback.
+                            let can_reuse = stream.as_ref().is_some_and(|s| {
+                                s.path == path_str
+                                    && s.resolution_divisor == latest.resolution_divisor
+                                    && s.next_frame_index() <= latest.request.frame_index
+                                    && latest.request.frame_index - s.next_frame_index() <= 16
+                            });
+                            if !can_reuse {
+                                stream = VideoStreamReader::spawn(
+                                    &latest.request.path,
+                                    latest.request.frame_index,
+                                    latest.request.target_tick,
+                                    latest.request.target_width,
+                                    latest.request.target_height,
+                                    latest.request.color_matrix,
+                                    latest.request.color_range,
+                                    latest.resolution_divisor,
+                                )
+                                .ok();
+                            }
+                            let mut found: Option<DecodedFrame> = None;
+                            if let Some(reader) = stream.as_mut() {
+                                while reader.next_frame_index() <= latest.request.frame_index {
+                                    match reader.read_next_frame() {
+                                        Ok(Some(frame)) => {
+                                            let fkey = FrameCacheKey {
+                                                path: path_str.clone(),
+                                                frame_index: frame.frame_index,
+                                                resolution_divisor: latest.resolution_divisor,
+                                            };
+                                            if let Ok(mut c) = cache.lock() {
+                                                c.insert(fkey, frame.clone());
+                                            }
+                                            if frame.frame_index == latest.request.frame_index {
+                                                found = Some(frame);
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            stream = None;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(frame) = found {
+                                Ok(frame)
+                            } else {
+                                match decoder.decode_frame(&latest.request) {
+                                    Ok(frame) => {
+                                        if let Ok(mut c) = cache.lock() {
+                                            c.insert(key, frame.clone());
+                                        }
+                                        Ok(frame)
+                                    }
+                                    Err(err) => Err(err.to_string()),
+                                }
+                            }
+                        } else {
+                            stream = None;
+                            match decoder.decode_frame(&latest.request) {
+                                Ok(frame) => {
+                                    if let Ok(mut c) = cache.lock() {
+                                        c.insert(key, frame.clone());
+                                    }
+                                    Ok(frame)
+                                }
+                                Err(err) => Err(err.to_string()),
+                            }
+                        };
+                        if res_tx
+                            .send(DecodeWorkerResult {
+                                frame_index: latest.request.frame_index,
+                                resolution_divisor: latest.resolution_divisor,
+                                outcome,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        ctx_clone.request_repaint();
+                    }
+                }));
+            });
+
+        if spawned.is_ok() {
+            self.decode_tx = Some(job_tx);
+            self.decode_rx = Some(res_rx);
+        }
+    }
+
+    fn load_media_in_viewer(&mut self, ctx: &egui::Context, media_id: &MediaId) {
+        let resp = self
+            .engine
+            .execute_envelope("viewer.load", &json!({ "media_id": media_id.as_str() }));
+        if resp.ok {
+            self.viewer_state.reset_frame();
+            self.last_playback_tick_time = None;
+            self.playback_tick_pos = 0.0;
+            self.request_active_viewer_frame(ctx);
+        } else {
+            self.viewer_state.reset_frame();
+            self.viewer_state.decode_error = resp.error.map(|e| e.message);
+        }
+    }
+
+    fn request_active_viewer_frame(&mut self, ctx: &egui::Context) {
+        let viewer = self.engine.viewer_state().clone();
+        if !viewer.loaded {
+            return;
+        }
+        let Some(path_str) = viewer.source_path else {
+            return;
+        };
+        let Some(kind) = viewer.source_kind else {
+            return;
+        };
+        let res = self.engine.settings().playback_resolution;
+        if self.viewer_state.displayed_frame_index == Some(viewer.current_frame_index)
+            && self.viewer_state.displayed_resolution == Some(res.divisor())
+        {
+            return;
+        }
+        self.ensure_decode_worker(ctx);
+        let Some(tx) = &self.decode_tx else {
+            return;
+        };
+        let (mut tw, mut th) = res.scaled_dimensions(viewer.source_width, viewer.source_height);
+        // Cap huge still images (e.g. 5K+ JPEGs) to 1920x1080 preview bounds so display stays instant.
+        if matches!(kind, MediaKind::Image | MediaKind::ImageSequence) && (tw > 1920 || th > 1080) {
+            let scale = (1920.0 / tw as f32).min(1080.0 / th as f32);
+            tw = ((tw as f32 * scale).round() as u32).max(2);
+            th = ((th as f32 * scale).round() as u32).max(2);
+        }
+        let _ = tx.send(PendingDecode {
+            request: DecodeRequest {
+                path: PathBuf::from(path_str),
+                kind,
+                target_tick: Tick::from_raw(viewer.current_tick),
+                frame_index: viewer.current_frame_index,
+                target_width: tw,
+                target_height: th,
+                color_matrix: viewer.color_matrix,
+                color_range: viewer.color_range,
+            },
+            resolution_divisor: res.divisor(),
+        });
+    }
+
+    fn poll_decoded_frames(&mut self, ctx: &egui::Context) {
+        let mut latest: Option<DecodeWorkerResult> = None;
+        if let Some(rx) = &self.decode_rx {
+            while let Ok(res) = rx.try_recv() {
+                latest = Some(res);
+            }
+        }
+        let Some(result) = latest else {
+            return;
+        };
+        match result.outcome {
+            Ok(decoded) => {
+                self.viewer_state.decode_error = None;
+                self.viewer_state.displayed_frame_index = Some(result.frame_index);
+                self.viewer_state.displayed_resolution = Some(result.resolution_divisor);
+                self.viewer_state.generation = self.viewer_state.generation.wrapping_add(1);
+                match decoded.pixels {
+                    DecodedPixelFormat::Yuv420p { y, u, v } if self.viewer_state.has_wgpu => {
+                        self.viewer_state.rgba_texture = None;
+                        self.viewer_state.gpu_yuv_frame = Some(GpuYuvFrame {
+                            generation: self.viewer_state.generation,
+                            width: decoded.width,
+                            height: decoded.height,
+                            y: Arc::new(y),
+                            u: Arc::new(u),
+                            v: Arc::new(v),
+                            color_matrix: decoded.color_matrix,
+                            color_range: decoded.color_range,
+                        });
+                    }
+                    DecodedPixelFormat::Yuv420p { y, u, v } => {
+                        let rgba = yuv420p_to_rgba8(
+                            &y,
+                            &u,
+                            &v,
+                            decoded.width,
+                            decoded.height,
+                            decoded.color_matrix,
+                            decoded.color_range,
+                        );
+                        let img = ColorImage::from_rgba_unmultiplied(
+                            [decoded.width as usize, decoded.height as usize],
+                            &rgba,
+                        );
+                        let tex =
+                            ctx.load_texture("kiri_viewer_frame", img, TextureOptions::LINEAR);
+                        self.viewer_state.gpu_yuv_frame = None;
+                        self.viewer_state.rgba_texture = Some(tex);
+                    }
+                    DecodedPixelFormat::Rgba8(rgba) => {
+                        let img = ColorImage::from_rgba_unmultiplied(
+                            [decoded.width as usize, decoded.height as usize],
+                            &rgba,
+                        );
+                        let tex =
+                            ctx.load_texture("kiri_viewer_frame", img, TextureOptions::LINEAR);
+                        self.viewer_state.gpu_yuv_frame = None;
+                        self.viewer_state.rgba_texture = Some(tex);
+                    }
+                }
+            }
+            Err(err) => {
+                self.viewer_state.decode_error = Some(err);
+            }
+        }
+    }
+
+    fn tick_viewer_playback(&mut self, ctx: &egui::Context) {
+        let viewer = self.engine.viewer_state();
+        if !viewer.loaded || !viewer.playing || viewer.shuttle_rate == 0 {
+            self.last_playback_tick_time = None;
+            return;
+        }
+        let now = Instant::now();
+        let prev = self.last_playback_tick_time.replace(now).unwrap_or(now);
+        let dt_secs = now.duration_since(prev).as_secs_f64().min(0.2);
+        let delta_ticks = dt_secs
+            * f64::from(viewer.shuttle_rate)
+            * (kiri_engine::Tick::from_seconds_i64(1)
+                .map_or(254_016_000_000_f64, |t| t.raw() as f64));
+        let duration = viewer.duration_ticks as f64;
+        if duration <= 0.0 {
+            return;
+        }
+        // Loop smoothly by default in both forward and reverse shuttle playback.
+        let mut next_pos = self.playback_tick_pos + delta_ticks;
+        if next_pos >= duration {
+            next_pos %= duration;
+        } else if next_pos < 0.0 {
+            next_pos = duration - ((-next_pos) % duration);
+        }
+        self.playback_tick_pos = next_pos;
+        self.engine
+            .set_viewer_position_ticks(Tick::from_raw(next_pos as i64));
+        ctx.request_repaint_after(Duration::from_millis(16));
+        self.request_active_viewer_frame(ctx);
+    }
+
+    fn handle_viewer_action(&mut self, ctx: &egui::Context, action: ViewerPanelAction) {
+        match action {
+            ViewerPanelAction::None => {}
+            ViewerPanelAction::PlayPause => self.dispatch_command(ctx, "viewer.play_pause"),
+            ViewerPanelAction::StepBack => self.dispatch_command(ctx, "viewer.step_back"),
+            ViewerPanelAction::StepForward => self.dispatch_command(ctx, "viewer.step_forward"),
+            ViewerPanelAction::SeekFrame(frame) => {
+                let resp = self
+                    .engine
+                    .execute_envelope("viewer.seek", &json!({ "frame": frame }));
+                if resp.ok {
+                    self.playback_tick_pos = self.engine.viewer_state().current_tick as f64;
+                    self.request_active_viewer_frame(ctx);
+                }
+            }
+            ViewerPanelAction::SetZoom(mode) => {
+                let params = match mode {
+                    ViewerZoomMode::Fit => json!({ "mode": "fit" }),
+                    ViewerZoomMode::Zoom { factor } => json!({ "mode": "zoom", "factor": factor }),
+                };
+                let _ = self.engine.execute_envelope("viewer.set_zoom", &params);
+            }
+            ViewerPanelAction::SetResolution(res) => {
+                if let Ok(val) = serde_json::to_value(res) {
+                    let _ = self
+                        .engine
+                        .execute_envelope("settings.set", &json!({ "playback_resolution": val }));
+                    self.viewer_state.displayed_resolution = None;
+                    self.request_active_viewer_frame(ctx);
+                }
+            }
+            ViewerPanelAction::ToggleFullscreen => {
+                self.dispatch_command(ctx, "viewer.toggle_fullscreen");
+            }
+        }
+    }
+
     fn handle_media_action(&mut self, ctx: &egui::Context, action: MediaPanelAction) {
         match action {
             MediaPanelAction::None => {}
@@ -1471,6 +2053,22 @@ impl KiriApp {
                 if !resp.ok {
                     self.record_command_error("Could not move media", resp.error);
                 }
+            }
+            MediaPanelAction::CopyMedia { media_ids, bin_id } => {
+                let ids: Vec<&str> = media_ids.iter().map(MediaId::as_str).collect();
+                let resp = self.engine.execute_envelope(
+                    "media.copy",
+                    &json!({
+                        "media_ids": ids,
+                        "bin_id": bin_id.as_ref().map(BinId::as_str),
+                    }),
+                );
+                if !resp.ok {
+                    self.record_command_error("Could not copy media", resp.error);
+                }
+            }
+            MediaPanelAction::PasteMedia { bin_id } => {
+                self.paste_media_into_bin(bin_id);
             }
             MediaPanelAction::SetMediaLabel { media_ids, label } => {
                 let ids: Vec<&str> = media_ids.iter().map(MediaId::as_str).collect();
@@ -1618,6 +2216,45 @@ impl KiriApp {
         }
     }
 
+    fn paste_media_into_bin(&mut self, bin_id: Option<BinId>) {
+        let Some(clip) = self.media_state.clipboard.clone() else {
+            return;
+        };
+        if clip.media_ids.is_empty() {
+            self.media_state.clipboard = None;
+            return;
+        }
+        let ids: Vec<&str> = clip.media_ids.iter().map(MediaId::as_str).collect();
+        let target_json = bin_id
+            .as_ref()
+            .map_or(serde_json::Value::Null, |id| json!(id.as_str()));
+        match clip.mode {
+            MediaClipboardMode::Cut => {
+                let resp = self.engine.execute_envelope(
+                    "media.move",
+                    &json!({ "media_ids": ids, "bin_id": target_json }),
+                );
+                if resp.ok {
+                    self.media_state.clipboard = None;
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not move media", resp.error);
+                }
+            }
+            MediaClipboardMode::Copy => {
+                let resp = self.engine.execute_envelope(
+                    "media.copy",
+                    &json!({ "media_ids": ids, "bin_id": target_json }),
+                );
+                if resp.ok {
+                    self.status_error = None;
+                } else {
+                    self.record_command_error("Could not copy media", resp.error);
+                }
+            }
+        }
+    }
+
     fn process_global_shortcuts(&mut self, ui: &mut egui::Ui) {
         if self.settings_window.is_recording_shortcut()
             || self.command_palette.open
@@ -1626,9 +2263,59 @@ impl KiriApp {
         {
             return;
         }
-        let bindings: Vec<(String, kiri_engine::KeyBinding)> =
-            self.engine.effective_keymap().into_iter().collect();
         let text_focused = ui.ctx().egui_wants_keyboard_input();
+
+        // winit/egui translates Ctrl+C/X/V into Event::Copy/Cut/Paste instead of Event::Key.
+        if !text_focused && self.engine.project().is_some() {
+            let effective = self.engine.effective_keymap();
+            let copy_is_std = effective
+                .get("ui.copy_media")
+                .is_some_and(|b| b.primary && !b.alt && !b.shift && b.key == "C");
+            let cut_is_std = effective
+                .get("ui.cut_media")
+                .is_some_and(|b| b.primary && !b.alt && !b.shift && b.key == "X");
+            let paste_is_std = effective
+                .get("ui.paste_media")
+                .is_some_and(|b| b.primary && !b.alt && !b.shift && b.key == "V");
+
+            let mut clipboard_cmd: Option<&'static str> = None;
+            ui.input_mut(|i| {
+                i.events.retain(|ev| match ev {
+                    egui::Event::Copy if copy_is_std && clipboard_cmd.is_none() => {
+                        clipboard_cmd = Some("ui.copy_media");
+                        false
+                    }
+                    egui::Event::Cut if cut_is_std && clipboard_cmd.is_none() => {
+                        clipboard_cmd = Some("ui.cut_media");
+                        false
+                    }
+                    egui::Event::Paste(_) if paste_is_std && clipboard_cmd.is_none() => {
+                        clipboard_cmd = Some("ui.paste_media");
+                        false
+                    }
+                    _ => true,
+                });
+            });
+            if let Some(cmd_id) = clipboard_cmd {
+                let ctx = ui.ctx().clone();
+                self.dispatch_command(&ctx, cmd_id);
+                return;
+            }
+        }
+
+        let bindings: Vec<(String, kiri_engine::KeyBinding)> = self
+            .engine
+            .effective_keymap()
+            .into_iter()
+            .filter(|(id, _)| {
+                // Keep Ctrl+A/C/X/V routed to text inputs when typing in search/rename fields.
+                !(text_focused
+                    && matches!(
+                        id.as_str(),
+                        "ui.select_all_media" | "ui.copy_media" | "ui.cut_media" | "ui.paste_media"
+                    ))
+            })
+            .collect();
         if let Some(cmd_id) = match_and_consume_shortcut(ui, &bindings, text_focused) {
             let history = self.engine.history_snapshot();
             if (cmd_id == "project.undo" && !history.can_undo)
@@ -1688,6 +2375,8 @@ impl eframe::App for KiriApp {
         self.poll_file_picker(&ctx);
         self.poll_import_job(&ctx);
         self.poll_thumbnails(&ctx);
+        self.poll_decoded_frames(&ctx);
+        self.tick_viewer_playback(&ctx);
         self.handle_os_file_drops(&ctx);
         let _ = self.engine.tick_autosave(now_epoch_ms());
 
@@ -1695,15 +2384,27 @@ impl eframe::App for KiriApp {
             self.engine.mark_clean_close();
         }
 
+        // Escape exits viewer fullscreen cleanly before closing any dialog.
+        if self.engine.viewer_state().fullscreen
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.dispatch_command(&ctx, "viewer.toggle_fullscreen");
+        }
+
         self.process_global_shortcuts(ui);
 
-        self.draw_menu_bar(ui);
-        self.draw_warning_bar(ui);
+        let is_fs = self.engine.viewer_state().fullscreen && self.engine.viewer_state().loaded;
+        if !is_fs {
+            self.draw_menu_bar(ui);
+            self.draw_warning_bar(ui);
+        }
         self.draw_workspace(ui);
-        self.draw_command_palette(ui);
-        self.draw_project_dialogs(ui);
-        self.draw_about_window(ui);
-        self.draw_settings_window(ui);
+        if !is_fs {
+            self.draw_command_palette(ui);
+            self.draw_project_dialogs(ui);
+            self.draw_about_window(ui);
+            self.draw_settings_window(ui);
+        }
     }
 }
 
@@ -1912,5 +2613,86 @@ mod tests {
         out.textures_delta.clear();
         assert!(!app.is_about_open());
         assert!(app.is_settings_open());
+    }
+
+    #[test]
+    fn egui_clipboard_events_trigger_media_copy_cut_and_paste() {
+        let ctx = egui::Context::default();
+        let mut app = KiriApp::new(&ctx, Engine::new());
+        let _ = app
+            .engine_mut()
+            .execute("project.new", &json!({ "name": "Clip Event Test" }));
+        let imported = app
+            .engine_mut()
+            .execute(
+                "media.commit_import",
+                &json!({
+                    "items": [
+                        { "name": "a.mp4", "path": "C:/a.mp4", "kind": "video" },
+                        { "name": "b.mp4", "path": "C:/b.mp4", "kind": "video" }
+                    ]
+                }),
+            )
+            .unwrap();
+        let bin = app
+            .engine_mut()
+            .execute("bin.create", &json!({ "name": "Clips" }))
+            .unwrap();
+        let bin_id = kiri_engine::BinId::parse(bin["bin_id"].as_str().unwrap()).unwrap();
+        let ids: Vec<MediaId> = imported["imported_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| MediaId::parse(v.as_str().unwrap()).unwrap())
+            .collect();
+        app.media_state.visible_media_ids = ids.clone();
+        app.media_state.select_all_visible(&ids);
+
+        let run_event = |app: &mut KiriApp, ev: egui::Event| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1366.0, 768.0),
+                )),
+                events: vec![ev],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.process_global_shortcuts(ui);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Cut via Event::Cut stages both selected items in Cut mode.
+        run_event(&mut app, egui::Event::Cut);
+        let clip = app.media_state.clipboard.as_ref().unwrap();
+        assert_eq!(clip.mode, MediaClipboardMode::Cut);
+        assert_eq!(clip.media_ids.len(), 2);
+
+        // Open Clips bin and Paste via Event::Paste moves both items in and clears clipboard.
+        app.media_state.active_bin_id = Some(bin_id.clone());
+        run_event(&mut app, egui::Event::Paste(String::new()));
+        assert!(app.media_state.clipboard.is_none());
+        let in_bin = app
+            .engine_mut()
+            .execute("media.list", &json!({ "bin_id": bin_id.as_str() }))
+            .unwrap();
+        assert_eq!(in_bin["total_count"], 2);
+
+        // Copy via Event::Copy + Paste back into root duplicates both items.
+        run_event(&mut app, egui::Event::Copy);
+        assert_eq!(
+            app.media_state.clipboard.as_ref().unwrap().mode,
+            MediaClipboardMode::Copy
+        );
+        app.media_state.active_bin_id = None;
+        run_event(&mut app, egui::Event::Paste(String::new()));
+        assert_eq!(app.engine().project().unwrap().media.len(), 4);
+
+        // Delete removes currently selected media items non-destructively (undoable).
+        app.dispatch_command(&ctx, "ui.delete_media");
+        assert_eq!(app.engine().project().unwrap().media.len(), 2);
+        app.dispatch_command(&ctx, "project.undo");
+        assert_eq!(app.engine().project().unwrap().media.len(), 4);
     }
 }

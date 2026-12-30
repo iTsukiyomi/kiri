@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use kiri_core::{
     AccentColor, BatchResponse, BatchStep, BatchStepResult, Clip, ClipId, CommandDescriptor,
     CommandResponse, DEFAULT_HEIGHT, DEFAULT_WIDTH, EditorTheme, FrameRate, HistorySnapshot,
-    KeyBinding, LayoutNode, MediaId, PROJECT_SCHEMA_VERSION, Project, ProjectId, ProjectSummary,
-    Sequence, SequenceId, Settings, ShortcutConflict, ThemeMode, Tick, Track, TrackId, TrackKind,
-    UndoStack, default_keymap, find_conflicts, resolve_keymap,
+    KeyBinding, LayoutNode, MediaId, PROJECT_SCHEMA_VERSION, PlaybackResolution, Project,
+    ProjectId, ProjectSummary, Sequence, SequenceId, Settings, ShortcutConflict, ThemeMode, Tick,
+    Track, TrackId, TrackKind, UndoStack, default_keymap, find_conflicts, resolve_keymap,
 };
-use kiri_media::ThumbnailCache;
+use kiri_media::{FrameCache, FrameIndex, ThumbnailCache};
 use kiri_render::{FrameBuffer, render_empty_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,6 +113,9 @@ pub struct Engine {
     pub(crate) next_media_seq: u64,
     pub(crate) next_bin_seq: u64,
     thumb_cache: Arc<Mutex<ThumbnailCache>>,
+    pub(crate) viewer: crate::viewer::ViewerState,
+    pub(crate) frame_index: Option<FrameIndex>,
+    frame_cache: Arc<Mutex<FrameCache>>,
 }
 
 impl Default for Engine {
@@ -134,6 +137,9 @@ impl Default for Engine {
             next_media_seq: 1,
             next_bin_seq: 1,
             thumb_cache: Arc::new(Mutex::new(ThumbnailCache::new(None, max_bytes))),
+            viewer: crate::viewer::ViewerState::default(),
+            frame_index: None,
+            frame_cache: Arc::new(Mutex::new(FrameCache::default())),
         }
     }
 }
@@ -172,7 +178,16 @@ impl Engine {
             next_media_seq: 1,
             next_bin_seq: 1,
             thumb_cache: Arc::new(Mutex::new(ThumbnailCache::new(cache_dir, max_bytes))),
+            viewer: crate::viewer::ViewerState::default(),
+            frame_index: None,
+            frame_cache: Arc::new(Mutex::new(FrameCache::default())),
         }
+    }
+
+    /// Returns the shared bounded decoded frame cache backing both CLI and UI playback.
+    #[must_use]
+    pub fn frame_cache(&self) -> Arc<Mutex<FrameCache>> {
+        Arc::clone(&self.frame_cache)
     }
 
     /// Overrides the directory used for rolling autosave files, recovery journals, and thumbnails.
@@ -428,6 +443,7 @@ impl Engine {
         self.project_dirty = false;
         self.journal_seq = 0;
         self.undo.clear();
+        self.clear_viewer();
         true
     }
 
@@ -1031,6 +1047,7 @@ impl Engine {
             autosave_interval_secs: Option<u32>,
             autosave_versions_to_keep: Option<u32>,
             thumbnail_cache_mb: Option<u32>,
+            playback_resolution: Option<PlaybackResolution>,
         }
         let parsed: Params = parse_params(params)?;
         let mut next = self.settings.clone();
@@ -1062,6 +1079,9 @@ impl Engine {
         }
         if let Some(cache_mb) = parsed.thumbnail_cache_mb {
             next = next.with_thumbnail_cache_mb(cache_mb)?;
+        }
+        if let Some(res) = parsed.playback_resolution {
+            next = next.with_playback_resolution(res);
         }
 
         self.commit_settings(next)?;

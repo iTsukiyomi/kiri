@@ -2,10 +2,11 @@
 //! list/grid views, lazy background thumbnails, offline indicators, and drag-and-drop.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, CornerRadius, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
-    UiBuilder, Vec2,
+    Area, Color32, CornerRadius, Id, Key, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, UiBuilder, Vec2,
 };
 use kiri_engine::{
     BinId, FrameRate, ImportErrorEntry, MediaBin, MediaId, MediaItem, MediaKind, MediaLabel,
@@ -21,6 +22,23 @@ use crate::theme::{
 
 /// Maximum cached GPU thumbnail textures retained in the UI panel.
 const MAX_UI_TEXTURES: usize = 512;
+
+/// Hover duration over a bin folder while dragging before it opens automatically.
+pub const BIN_SPRING_LOAD_SECS: f32 = 1.0;
+
+/// Operation stored inside the in-app Media clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaClipboardMode {
+    Copy,
+    Cut,
+}
+
+/// In-app clipboard holding Media items staged by Copy (`Ctrl+C`) or Cut (`Ctrl+X`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaClipboard {
+    pub mode: MediaClipboardMode,
+    pub media_ids: Vec<MediaId>,
+}
 
 /// Actions emitted by the Media panel back to `KiriApp` so all edits run through `Engine`.
 #[derive(Debug, Clone)]
@@ -51,6 +69,13 @@ pub enum MediaPanelAction {
         media_ids: Vec<MediaId>,
         bin_id: Option<BinId>,
     },
+    CopyMedia {
+        media_ids: Vec<MediaId>,
+        bin_id: Option<BinId>,
+    },
+    PasteMedia {
+        bin_id: Option<BinId>,
+    },
     SetMediaLabel {
         media_ids: Vec<MediaId>,
         label: MediaLabel,
@@ -72,7 +97,16 @@ pub struct MediaPanelState {
     pub label_filter: Option<MediaLabel>,
     pub kind_filter: Option<MediaKind>,
     pub offline_only: bool,
+    /// Primary (active) selected item used by Inspector and instant Viewer preview.
     pub selected_media_id: Option<MediaId>,
+    /// All currently selected items (always includes `selected_media_id` when non-empty).
+    pub selected_media_ids: HashSet<MediaId>,
+    /// Anchor item used as the starting point for `Shift+Click` range selection.
+    selection_anchor: Option<MediaId>,
+    /// Ordered IDs currently visible in the panel (used by `Ctrl+A` / `Ctrl+C` / `Ctrl+X`).
+    pub visible_media_ids: Vec<MediaId>,
+    /// In-app clipboard for Copy / Cut / Paste across bins.
+    pub clipboard: Option<MediaClipboard>,
     pub creating_bin: bool,
     pub new_bin_name: String,
     pub focus_bin_input: bool,
@@ -87,7 +121,12 @@ pub struct MediaPanelState {
     pub unavailable_thumbs: HashSet<MediaId>,
     context_media: Option<MediaId>,
     context_bin: Option<BinId>,
-    drag_media_id: Option<MediaId>,
+    dragging_media_ids: Vec<MediaId>,
+    /// Tracks drag-hover target for 1s spring-load navigation (`None` = All Media root).
+    drag_hover_target: Option<(Option<BinId>, Instant)>,
+    marquee_start: Option<Pos2>,
+    marquee_additive: bool,
+    marquee_base: HashSet<MediaId>,
 }
 
 impl Default for MediaPanelState {
@@ -102,6 +141,10 @@ impl Default for MediaPanelState {
             kind_filter: None,
             offline_only: false,
             selected_media_id: None,
+            selected_media_ids: HashSet::new(),
+            selection_anchor: None,
+            visible_media_ids: Vec::new(),
+            clipboard: None,
             creating_bin: false,
             new_bin_name: String::new(),
             focus_bin_input: false,
@@ -116,7 +159,11 @@ impl Default for MediaPanelState {
             unavailable_thumbs: HashSet::new(),
             context_media: None,
             context_bin: None,
-            drag_media_id: None,
+            dragging_media_ids: Vec::new(),
+            drag_hover_target: None,
+            marquee_start: None,
+            marquee_additive: false,
+            marquee_base: HashSet::new(),
         }
     }
 }
@@ -125,7 +172,9 @@ impl MediaPanelState {
     /// Clears project-specific selections and GPU thumbnail textures (on project close/open).
     pub fn reset_for_project(&mut self) {
         self.active_bin_id = None;
-        self.selected_media_id = None;
+        self.clear_selection();
+        self.visible_media_ids.clear();
+        self.clipboard = None;
         self.creating_bin = false;
         self.new_bin_name.clear();
         self.renaming_bin = None;
@@ -136,7 +185,193 @@ impl MediaPanelState {
         self.unavailable_thumbs.clear();
         self.context_media = None;
         self.context_bin = None;
-        self.drag_media_id = None;
+        self.dragging_media_ids.clear();
+        self.drag_hover_target = None;
+        self.marquee_start = None;
+        self.marquee_additive = false;
+        self.marquee_base.clear();
+    }
+
+    /// Returns whether `id` is currently part of the Media selection.
+    #[must_use]
+    pub fn is_selected(&self, id: &MediaId) -> bool {
+        self.selected_media_ids.contains(id) || self.selected_media_id.as_ref() == Some(id)
+    }
+
+    /// Returns whether `id` is currently staged in a Cut clipboard operation.
+    #[must_use]
+    pub fn is_cut(&self, id: &MediaId) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(|c| c.mode == MediaClipboardMode::Cut && c.media_ids.contains(id))
+    }
+
+    /// Selects a single item exclusively and makes it the Shift-click anchor.
+    pub fn select_only(&mut self, id: MediaId) {
+        self.selected_media_ids.clear();
+        self.selected_media_ids.insert(id.clone());
+        self.selected_media_id = Some(id.clone());
+        self.selection_anchor = Some(id);
+    }
+
+    /// Clears all selected items and the Shift-click anchor.
+    pub fn clear_selection(&mut self) {
+        self.selected_media_ids.clear();
+        self.selected_media_id = None;
+        self.selection_anchor = None;
+    }
+
+    /// Toggles `id` inside the current multi-selection (`Ctrl+Click`).
+    pub fn toggle_select(&mut self, id: &MediaId) {
+        if self.selected_media_ids.contains(id) {
+            self.selected_media_ids.remove(id);
+            if self.selected_media_id.as_ref() == Some(id) {
+                self.selected_media_id = self
+                    .visible_media_ids
+                    .iter()
+                    .find(|v| self.selected_media_ids.contains(*v))
+                    .cloned()
+                    .or_else(|| self.selected_media_ids.iter().next().cloned());
+            }
+        } else {
+            self.selected_media_ids.insert(id.clone());
+            self.selected_media_id = Some(id.clone());
+            self.selection_anchor = Some(id.clone());
+        }
+    }
+
+    /// Selects a contiguous range between the current anchor and `target` (`Shift+Click`).
+    pub fn select_range(&mut self, ordered_ids: &[MediaId], target: &MediaId, additive: bool) {
+        let anchor_id = self
+            .selection_anchor
+            .as_ref()
+            .or(self.selected_media_id.as_ref());
+        let anchor_idx = anchor_id.and_then(|a| ordered_ids.iter().position(|id| id == a));
+        let target_idx = ordered_ids.iter().position(|id| id == target);
+
+        match (anchor_idx, target_idx) {
+            (Some(a), Some(b)) => {
+                if !additive {
+                    self.selected_media_ids.clear();
+                }
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                for id in &ordered_ids[lo..=hi] {
+                    self.selected_media_ids.insert(id.clone());
+                }
+                self.selected_media_id = Some(target.clone());
+            }
+            _ => {
+                if additive {
+                    self.selected_media_ids.insert(target.clone());
+                    self.selected_media_id = Some(target.clone());
+                    self.selection_anchor = Some(target.clone());
+                } else {
+                    self.select_only(target.clone());
+                }
+            }
+        }
+    }
+
+    /// Selects every item currently visible in the Media panel (`Ctrl+A`).
+    pub fn select_all_visible(&mut self, ordered_ids: &[MediaId]) {
+        self.selected_media_ids = ordered_ids.iter().cloned().collect();
+        if let Some(first) = ordered_ids.first() {
+            if !self
+                .selected_media_id
+                .as_ref()
+                .is_some_and(|id| self.selected_media_ids.contains(id))
+            {
+                self.selected_media_id = Some(first.clone());
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(first.clone());
+            }
+        } else {
+            self.selected_media_id = None;
+            self.selection_anchor = None;
+        }
+    }
+
+    /// Returns selected IDs ordered by `ordered_ids` (falling back to any extra selected IDs).
+    #[must_use]
+    pub fn selected_ids_ordered(&self, ordered_ids: &[MediaId]) -> Vec<MediaId> {
+        let mut out: Vec<MediaId> = ordered_ids
+            .iter()
+            .filter(|id| self.selected_media_ids.contains(*id))
+            .cloned()
+            .collect();
+        if out.is_empty()
+            && let Some(primary) = &self.selected_media_id
+        {
+            out.push(primary.clone());
+        }
+        out
+    }
+
+    /// Returns all selected IDs when `fallback` is already selected, else just `[fallback]`.
+    #[must_use]
+    pub fn selected_ids_or(&self, fallback: &MediaId, ordered_ids: &[MediaId]) -> Vec<MediaId> {
+        if self.selected_media_ids.contains(fallback) && self.selected_media_ids.len() > 1 {
+            let ordered = self.selected_ids_ordered(ordered_ids);
+            if !ordered.is_empty() {
+                return ordered;
+            }
+        }
+        vec![fallback.clone()]
+    }
+
+    /// Stages the current selection into the clipboard with `mode`. Returns `true` if non-empty.
+    pub fn stage_clipboard(&mut self, mode: MediaClipboardMode) -> bool {
+        let ids = self.selected_ids_ordered(&self.visible_media_ids);
+        if ids.is_empty() {
+            return false;
+        }
+        self.clipboard = Some(MediaClipboard {
+            mode,
+            media_ids: ids,
+        });
+        true
+    }
+
+    /// Removes IDs from selection/anchor/clipboard that no longer exist in `items`.
+    pub fn prune_against_items(&mut self, items: &[MediaItem]) {
+        let valid: HashSet<&MediaId> = items.iter().map(|m| &m.id).collect();
+        self.selected_media_ids.retain(|id| valid.contains(id));
+        if let Some(sel) = &self.selected_media_id
+            && !valid.contains(sel)
+        {
+            self.selected_media_id = self.selected_media_ids.iter().next().cloned();
+        } else if let Some(sel) = &self.selected_media_id
+            && !self.selected_media_ids.contains(sel)
+        {
+            self.selected_media_ids.insert(sel.clone());
+        }
+        if let Some(anchor) = &self.selection_anchor
+            && !valid.contains(anchor)
+        {
+            self.selection_anchor = self.selected_media_id.clone();
+        }
+        if let Some(clip) = &mut self.clipboard {
+            clip.media_ids.retain(|id| valid.contains(id));
+            if clip.media_ids.is_empty() {
+                self.clipboard = None;
+            }
+        }
+        self.dragging_media_ids.retain(|id| valid.contains(id));
+    }
+
+    /// Returns whether any items are currently selected.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.selected_media_ids.is_empty() || self.selected_media_id.is_some()
+    }
+
+    /// Returns whether the clipboard currently holds items to paste.
+    #[must_use]
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(|c| !c.media_ids.is_empty())
     }
 
     /// Drops cached GPU textures for removed or invalidated items.
@@ -168,6 +403,27 @@ impl MediaPanelState {
     }
 }
 
+/// Computes the marquee (rubber-band) selection set for items intersecting `marquee`.
+#[must_use]
+pub fn compute_marquee_selection(
+    base: &HashSet<MediaId>,
+    item_rects: &[(MediaId, Rect)],
+    marquee: Rect,
+    additive: bool,
+) -> HashSet<MediaId> {
+    let mut next = if additive {
+        base.clone()
+    } else {
+        HashSet::new()
+    };
+    for (id, rect) in item_rects {
+        if rect.intersects(marquee) {
+            next.insert(id.clone());
+        }
+    }
+    next
+}
+
 /// Draws the Media library panel inside `full_rect` and returns `(action, thumb_requests)`.
 pub fn draw_media_panel(
     ui: &mut egui::Ui,
@@ -188,12 +444,41 @@ pub fn draw_media_panel(
         state.active_bin_id = None;
     }
 
-    // Ensure selected_media_id still exists.
-    if let Some(sel) = &state.selected_media_id
-        && !items.iter().any(|m| &m.id == sel)
-    {
-        state.selected_media_id = None;
+    // Prune selection, anchor, clipboard, and drag list against live project items.
+    state.prune_against_items(items);
+
+    // Escape cancels an active internal drag cleanly.
+    if !state.dragging_media_ids.is_empty() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        state.dragging_media_ids.clear();
+        state.drag_hover_target = None;
     }
+
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+    let mut dropped_on_target = false;
+    let mut hovered_nav_target_this_frame = false;
+
+    // Precompute filtered/sorted items so breadcrumb, shortcuts, and click handlers share exact order.
+    let child_bins: Vec<&MediaBin> = if state.search.trim().is_empty() && !state.offline_only {
+        bins.iter()
+            .filter(|b| b.parent_id == state.active_bin_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let query = MediaQuery {
+        bin_id: state.active_bin_id.clone(),
+        include_subbins: false,
+        search: state.search.clone(),
+        label: state.label_filter,
+        kind: state.kind_filter,
+        offline_only: state.offline_only,
+        sort_by: state.sort_field,
+        sort_order: state.sort_order,
+    };
+    let filtered_items = filter_and_sort_media(items, bins, &query);
+    let ordered_ids: Vec<MediaId> = filtered_items.iter().map(|m| m.id.clone()).collect();
+    state.visible_media_ids = ordered_ids.clone();
 
     ui.scope_builder(UiBuilder::new().max_rect(full_rect), |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -591,11 +876,13 @@ pub fn draw_media_panel(
             content_top = bin_strip.bottom() + 1.0;
         }
 
-        // Breadcrumb bar when inside a bin or filtering by label/offline.
+        // Breadcrumb bar when inside a bin, filtering, multi-selecting, or holding clipboard items.
         let show_crumb = state.active_bin_id.is_some()
             || state.label_filter.is_some()
             || state.offline_only
-            || state.kind_filter.is_some();
+            || state.kind_filter.is_some()
+            || state.selected_media_ids.len() > 1
+            || state.has_clipboard();
         if show_crumb {
             let crumb_rect = Rect::from_min_size(
                 Pos2::new(full_rect.left(), content_top),
@@ -609,30 +896,59 @@ pub fn draw_media_panel(
                 Stroke::new(1.0, tokens.border.gamma_multiply(0.7)),
             );
             let inner = crumb_rect.shrink2(Vec2::new(SPACE_1, 2.0));
+            let bin_chain = build_bin_chain(bins, state.active_bin_id.as_ref());
             ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                 ui.horizontal_centered(|ui| {
-                    if state.active_bin_id.is_some()
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("All Media")
-                                        .size(FONT_SIZE_KEYCAP)
-                                        .color(tokens.accent),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                    {
-                        state.active_bin_id = None;
-                    }
-                    if let Some(active) = &state.active_bin_id
-                        && let Some(bin) = bins.iter().find(|b| &b.id == active)
-                    {
-                        ui.label(
-                            RichText::new(format!("/ {}", bin.name))
-                                .size(FONT_SIZE_KEYCAP)
-                                .color(tokens.text_primary),
+                    if !bin_chain.is_empty() {
+                        let (hit_root, drop_root) = draw_breadcrumb_drop_target(
+                            ui,
+                            "All Media",
+                            None,
+                            state,
+                            tokens,
+                            pointer_pos,
+                            pointer_down,
+                            &mut action,
                         );
+                        if hit_root {
+                            hovered_nav_target_this_frame = true;
+                        }
+                        if drop_root {
+                            dropped_on_target = true;
+                        }
+
+                        let last_idx = bin_chain.len() - 1;
+                        for (idx, bin) in bin_chain.iter().enumerate() {
+                            ui.label(
+                                RichText::new("/")
+                                    .size(FONT_SIZE_KEYCAP)
+                                    .color(tokens.text_muted),
+                            );
+                            if idx < last_idx {
+                                let (hit_anc, drop_anc) = draw_breadcrumb_drop_target(
+                                    ui,
+                                    &bin.name,
+                                    Some(bin.id.clone()),
+                                    state,
+                                    tokens,
+                                    pointer_pos,
+                                    pointer_down,
+                                    &mut action,
+                                );
+                                if hit_anc {
+                                    hovered_nav_target_this_frame = true;
+                                }
+                                if drop_anc {
+                                    dropped_on_target = true;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(&bin.name)
+                                        .size(FONT_SIZE_KEYCAP)
+                                        .color(tokens.text_primary),
+                                );
+                            }
+                        }
                     }
                     if state.offline_only {
                         ui.label(
@@ -667,6 +983,44 @@ pub fn draw_media_panel(
                             state.label_filter = None;
                             state.kind_filter = None;
                         }
+                        if let Some(clip) = &state.clipboard {
+                            let verb = if clip.mode == MediaClipboardMode::Cut {
+                                "cut"
+                            } else {
+                                "copied"
+                            };
+                            let count = clip.media_ids.len();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .size(FONT_SIZE_KEYCAP)
+                                            .color(tokens.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Clear clipboard")
+                                .clicked()
+                            {
+                                state.clipboard = None;
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("{count} {verb}"))
+                                        .size(FONT_SIZE_KEYCAP)
+                                        .color(tokens.accent),
+                                )
+                                .on_hover_text("Press Ctrl+V (or right-click) to paste");
+                            }
+                        } else if state.selected_media_ids.len() > 1 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} selected",
+                                    state.selected_media_ids.len()
+                                ))
+                                .size(FONT_SIZE_KEYCAP)
+                                .color(tokens.text_secondary),
+                            );
+                        }
                     });
                 });
             });
@@ -675,77 +1029,269 @@ pub fn draw_media_panel(
 
         let body_rect = Rect::from_min_max(Pos2::new(full_rect.left(), content_top), full_rect.max);
 
-        // Filter child bins at current level.
-        let child_bins: Vec<&MediaBin> = if state.search.trim().is_empty() && !state.offline_only {
-            bins.iter()
-                .filter(|b| b.parent_id == state.active_bin_id)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let query = MediaQuery {
-            bin_id: state.active_bin_id.clone(),
-            include_subbins: false,
-            search: state.search.clone(),
-            label: state.label_filter,
-            kind: state.kind_filter,
-            offline_only: state.offline_only,
-            sort_by: state.sort_field,
-            sort_order: state.sort_order,
-        };
-        let filtered_items = filter_and_sort_media(items, bins, &query);
-
         // Empty state when library has zero items and zero bins at this level.
         if items.is_empty() && bins.is_empty() {
             draw_empty_library(ui, body_rect, tokens, &mut action);
-        } else if filtered_items.is_empty() && child_bins.is_empty() {
-            draw_no_matches(ui, body_rect, tokens);
         } else {
-            let inner_body = body_rect.shrink2(Vec2::new(SPACE_1, SPACE_1));
-            ui.scope_builder(UiBuilder::new().max_rect(inner_body), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("media_library_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Draw bins first.
-                        for bin in &child_bins {
-                            draw_bin_row(ui, bin, state, tokens, &mut action);
+            // Register empty-background interaction BEFORE child bins/items so bins/items win
+            // hit-testing on themselves while gaps and empty area support marquee drag & clear.
+            let bg_interact_rect = Rect::from_min_max(
+                body_rect.min,
+                Pos2::new(
+                    (body_rect.right() - 10.0).max(body_rect.left()),
+                    body_rect.bottom(),
+                ),
+            );
+            let bg_resp = ui.interact(
+                bg_interact_rect,
+                Id::unique("media_panel_bg_marquee"),
+                Sense::click_and_drag(),
+            );
+            if bg_resp.clicked() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                state.clear_selection();
+            }
+            if bg_resp.drag_started() && state.dragging_media_ids.is_empty() {
+                let origin = ui.input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                });
+                let mods = ui.input(|i| i.modifiers);
+                state.marquee_start = origin;
+                state.marquee_additive = mods.command || mods.shift;
+                state.marquee_base = if state.marquee_additive {
+                    state.selected_media_ids.clone()
+                } else {
+                    HashSet::new()
+                };
+            }
+            bg_resp.context_menu(|ui| {
+                let has_visible = !ordered_ids.is_empty();
+                if menu_row_button_enabled(
+                    ui,
+                    None,
+                    "Select All",
+                    Some("Ctrl+A"),
+                    has_visible,
+                    tokens,
+                )
+                .clicked()
+                    && has_visible
+                {
+                    state.select_all_visible(&ordered_ids);
+                    ui.close();
+                }
+                let can_paste = state.has_clipboard();
+                let paste_label = state.clipboard.as_ref().map_or_else(
+                    || "Paste Here".to_owned(),
+                    |c| {
+                        let n = c.media_ids.len();
+                        if n == 1 {
+                            "Paste Item Here".to_owned()
+                        } else {
+                            format!("Paste {n} Items Here")
                         }
-                        if !child_bins.is_empty() && !filtered_items.is_empty() {
-                            ui.add_space(SPACE_0_5);
-                        }
+                    },
+                );
+                if menu_row_button_enabled(
+                    ui,
+                    None,
+                    &paste_label,
+                    Some("Ctrl+V"),
+                    can_paste,
+                    tokens,
+                )
+                .clicked()
+                    && can_paste
+                {
+                    action = MediaPanelAction::PasteMedia {
+                        bin_id: state.active_bin_id.clone(),
+                    };
+                    ui.close();
+                }
+                menu_divider(ui, tokens);
+                if menu_row_button_enabled(ui, Some(Icon::BinAdd), "New Bin", None, true, tokens)
+                    .clicked()
+                {
+                    state.creating_bin = true;
+                    state.new_bin_name.clear();
+                    state.focus_bin_input = true;
+                    ui.close();
+                }
+            });
 
-                        match state.view_mode {
-                            MediaViewMode::List => {
-                                for item in &filtered_items {
-                                    draw_media_list_row(
+            if filtered_items.is_empty() && child_bins.is_empty() {
+                draw_no_matches(ui, body_rect, tokens);
+            } else {
+                let mut item_rects: Vec<(MediaId, Rect)> = Vec::with_capacity(filtered_items.len());
+                let inner_body = body_rect.shrink2(Vec2::new(SPACE_1, SPACE_1));
+                ui.scope_builder(UiBuilder::new().max_rect(inner_body), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("media_library_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Draw bins first.
+                            for bin in &child_bins {
+                                let (hit_bin, dropped) = draw_bin_row(
+                                    ui,
+                                    bin,
+                                    state,
+                                    tokens,
+                                    pointer_pos,
+                                    pointer_down,
+                                    &mut action,
+                                );
+                                if hit_bin {
+                                    hovered_nav_target_this_frame = true;
+                                }
+                                if dropped {
+                                    dropped_on_target = true;
+                                }
+                            }
+                            if !child_bins.is_empty() && !filtered_items.is_empty() {
+                                ui.add_space(SPACE_0_5);
+                            }
+
+                            match state.view_mode {
+                                MediaViewMode::List => {
+                                    for item in &filtered_items {
+                                        let rect = draw_media_list_row(
+                                            ui,
+                                            item,
+                                            bins,
+                                            &ordered_ids,
+                                            project_rate,
+                                            state,
+                                            tokens,
+                                            &mut action,
+                                            &mut thumb_requests,
+                                        );
+                                        item_rects.push((item.id.clone(), rect));
+                                    }
+                                }
+                                MediaViewMode::Grid => {
+                                    draw_media_grid(
                                         ui,
-                                        item,
+                                        &filtered_items,
                                         bins,
+                                        &ordered_ids,
                                         project_rate,
                                         state,
                                         tokens,
                                         &mut action,
                                         &mut thumb_requests,
+                                        &mut item_rects,
                                     );
                                 }
                             }
-                            MediaViewMode::Grid => {
-                                draw_media_grid(
-                                    ui,
-                                    &filtered_items,
-                                    bins,
-                                    project_rate,
-                                    state,
-                                    tokens,
-                                    &mut action,
-                                    &mut thumb_requests,
-                                );
-                            }
+                        });
+                });
+
+                // Update live marquee selection & paint translucent selection rectangle.
+                if let Some(start) = state.marquee_start {
+                    if pointer_down && let Some(curr) = pointer_pos {
+                        let marquee = Rect::from_two_pos(start, curr);
+                        let next_sel = compute_marquee_selection(
+                            &state.marquee_base,
+                            &item_rects,
+                            marquee,
+                            state.marquee_additive,
+                        );
+                        state.selected_media_ids = next_sel;
+                        if !state
+                            .selected_media_id
+                            .as_ref()
+                            .is_some_and(|id| state.selected_media_ids.contains(id))
+                        {
+                            state.selected_media_id = ordered_ids
+                                .iter()
+                                .find(|id| state.selected_media_ids.contains(*id))
+                                .cloned();
                         }
+                        if state.marquee_start.is_some()
+                            && state.selection_anchor.is_none()
+                            && state.selected_media_id.is_some()
+                        {
+                            state.selection_anchor = state.selected_media_id.clone();
+                        }
+                        let painter = ui.painter().with_clip_rect(body_rect);
+                        painter.rect(
+                            marquee,
+                            CornerRadius::same(2),
+                            tokens.accent.gamma_multiply(0.16),
+                            Stroke::new(1.0, tokens.accent.gamma_multiply(0.9)),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        state.marquee_start = None;
+                        state.marquee_base.clear();
+                    }
+                }
+            }
+        }
+
+        // Clean up spring-load hover timer when pointer leaves all bin/breadcrumb targets.
+        if !hovered_nav_target_this_frame {
+            state.drag_hover_target = None;
+        }
+
+        // Finalize or render floating preview for active internal media drag.
+        if !state.dragging_media_ids.is_empty() {
+            if pointer_down {
+                if let Some(pos) = pointer_pos {
+                    let count = state.dragging_media_ids.len();
+                    let label = if hovered_nav_target_this_frame {
+                        if count == 1 {
+                            "Drop here (hold 1s to open)".to_owned()
+                        } else {
+                            format!("Drop {count} items (hold 1s to open)")
+                        }
+                    } else if count == 1 {
+                        "Move 1 item".to_owned()
+                    } else {
+                        format!("Move {count} items")
+                    };
+                    Area::new(Id::unique("media_drag_ghost"))
+                        .order(Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(pos + Vec2::new(14.0, 10.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(tokens.elevated_bg)
+                                .stroke(Stroke::new(1.0, tokens.accent))
+                                .corner_radius(CornerRadius::same(RADIUS_SMALL))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(label)
+                                            .size(FONT_SIZE_KEYCAP)
+                                            .color(tokens.text_primary),
+                                    );
+                                });
+                        });
+                }
+            } else {
+                if !dropped_on_target
+                    && pointer_pos.is_some_and(|p| body_rect.contains(p))
+                    && matches!(action, MediaPanelAction::None)
+                {
+                    let target_bin = state.active_bin_id.clone();
+                    let needs_move = state.dragging_media_ids.iter().any(|id| {
+                        items
+                            .iter()
+                            .find(|m| &m.id == id)
+                            .is_some_and(|m| m.bin_id != target_bin)
                     });
-            });
+                    if needs_move {
+                        action = MediaPanelAction::MoveMedia {
+                            media_ids: state.dragging_media_ids.clone(),
+                            bin_id: target_bin,
+                        };
+                    }
+                }
+                state.dragging_media_ids.clear();
+                state.drag_hover_target = None;
+            }
         }
 
         // Subtle label filter strip at bottom if items exist.
@@ -861,28 +1407,182 @@ fn draw_no_matches(ui: &mut egui::Ui, rect: Rect, tokens: &ThemeTokens) {
     );
 }
 
+/// Tracks 1-second spring-load drag hover over a bin or breadcrumb target.
+/// Returns `(hover_progress_0_to_1, triggered_now)`.
+fn advance_spring_load(
+    ctx: &egui::Context,
+    slot: &mut Option<(Option<BinId>, Instant)>,
+    target: Option<BinId>,
+) -> (f32, bool) {
+    let now = Instant::now();
+    let started = match slot.as_ref() {
+        Some((existing, t)) if existing == &target => *t,
+        _ => {
+            *slot = Some((target, now));
+            now
+        }
+    };
+    let elapsed = now.duration_since(started).as_secs_f32();
+    let remaining = (BIN_SPRING_LOAD_SECS - elapsed).max(0.0);
+    let progress = (elapsed / BIN_SPRING_LOAD_SECS).clamp(0.0, 1.0);
+    if remaining <= 0.005 {
+        *slot = None;
+        ctx.request_repaint();
+        (1.0, true)
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f32(remaining.min(0.016)));
+        (progress, false)
+    }
+}
+
+/// Builds the ordered ancestor chain from root down to `active_bin_id`.
+fn build_bin_chain<'a>(bins: &'a [MediaBin], active_bin_id: Option<&BinId>) -> Vec<&'a MediaBin> {
+    let mut chain = Vec::new();
+    let mut cur = active_bin_id;
+    let mut guard = 0_usize;
+    while let Some(id) = cur
+        && guard < 32
+    {
+        guard += 1;
+        if let Some(bin) = bins.iter().find(|b| &b.id == id) {
+            chain.push(bin);
+            cur = bin.parent_id.as_ref();
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_breadcrumb_drop_target(
+    ui: &mut egui::Ui,
+    label: &str,
+    target_bin: Option<BinId>,
+    state: &mut MediaPanelState,
+    tokens: &ThemeTokens,
+    pointer_pos: Option<Pos2>,
+    pointer_down: bool,
+    action: &mut MediaPanelAction,
+) -> (bool, bool) {
+    let btn = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(FONT_SIZE_KEYCAP)
+                .color(tokens.accent),
+        )
+        .frame(false),
+    );
+    let drag_hovered = !state.dragging_media_ids.is_empty()
+        && pointer_pos.is_some_and(|p| btn.rect.expand(3.0).contains(p));
+    let mut dropped = false;
+
+    if drag_hovered {
+        let hit_rect = btn.rect.expand(2.0);
+        if pointer_down {
+            let (progress, triggered) =
+                advance_spring_load(ui.ctx(), &mut state.drag_hover_target, target_bin.clone());
+            if triggered {
+                state.active_bin_id = target_bin;
+            } else {
+                ui.painter().rect(
+                    hit_rect,
+                    CornerRadius::same(RADIUS_SMALL),
+                    tokens.accent_soft,
+                    Stroke::new(1.0, tokens.accent),
+                    StrokeKind::Inside,
+                );
+                if progress > 0.0 {
+                    let bar = Rect::from_min_size(
+                        Pos2::new(hit_rect.left() + 1.0, hit_rect.bottom() - 2.0),
+                        Vec2::new((hit_rect.width() - 2.0).max(0.0) * progress, 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(1), tokens.accent);
+                }
+            }
+        } else {
+            *action = MediaPanelAction::MoveMedia {
+                media_ids: state.dragging_media_ids.clone(),
+                bin_id: target_bin,
+            };
+            state.dragging_media_ids.clear();
+            state.drag_hover_target = None;
+            dropped = true;
+        }
+    } else if btn.clicked() {
+        state.active_bin_id = target_bin;
+    }
+
+    (drag_hovered, dropped)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_bin_row(
     ui: &mut egui::Ui,
     bin: &MediaBin,
     state: &mut MediaPanelState,
     tokens: &ThemeTokens,
+    pointer_pos: Option<Pos2>,
+    pointer_down: bool,
     action: &mut MediaPanelAction,
-) {
+) -> (bool, bool) {
     let row_h = 28.0;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
-    let bg = if resp.hovered() {
+    let drag_hovered =
+        !state.dragging_media_ids.is_empty() && pointer_pos.is_some_and(|p| rect.contains(p));
+    let mut dropped = false;
+    let mut hover_progress = 0.0_f32;
+
+    if drag_hovered {
+        if pointer_down {
+            let (progress, triggered) =
+                advance_spring_load(ui.ctx(), &mut state.drag_hover_target, Some(bin.id.clone()));
+            if triggered {
+                state.active_bin_id = Some(bin.id.clone());
+                return (true, false);
+            }
+            hover_progress = progress;
+        } else {
+            *action = MediaPanelAction::MoveMedia {
+                media_ids: state.dragging_media_ids.clone(),
+                bin_id: Some(bin.id.clone()),
+            };
+            state.dragging_media_ids.clear();
+            state.drag_hover_target = None;
+            dropped = true;
+        }
+    }
+
+    let bg = if drag_hovered {
+        tokens.accent_soft
+    } else if resp.hovered() {
         tokens.control_bg
     } else {
         tokens.elevated_bg.gamma_multiply(0.5)
+    };
+    let border_stroke = if drag_hovered {
+        Stroke::new(1.5, tokens.accent)
+    } else {
+        Stroke::new(1.0, tokens.border.gamma_multiply(0.6))
     };
     ui.painter().rect(
         rect,
         CornerRadius::same(RADIUS_SMALL),
         bg,
-        Stroke::new(1.0, tokens.border.gamma_multiply(0.6)),
+        border_stroke,
         StrokeKind::Inside,
     );
+    if drag_hovered && hover_progress > 0.0 {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 2.0, rect.bottom() - 3.0),
+            Vec2::new((rect.width() - 4.0) * hover_progress, 2.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), tokens.accent);
+    }
 
     if let Some((r, g, b)) = bin.label.rgb() {
         let dot_c = Color32::from_rgb(r, g, b);
@@ -932,7 +1632,7 @@ fn draw_bin_row(
                 };
             }
         }
-        return;
+        return (drag_hovered, dropped);
     }
 
     ui.painter().text(
@@ -955,6 +1655,16 @@ fn draw_bin_row(
         if menu_row_button_enabled(ui, Some(Icon::Folder), "Open Bin", None, true, tokens).clicked()
         {
             state.active_bin_id = Some(bin.id.clone());
+            ui.close();
+        }
+        let can_paste = state.has_clipboard();
+        if menu_row_button_enabled(ui, None, "Paste Here", Some("Ctrl+V"), can_paste, tokens)
+            .clicked()
+            && can_paste
+        {
+            *action = MediaPanelAction::PasteMedia {
+                bin_id: Some(bin.id.clone()),
+            };
             ui.close();
         }
         if menu_row_button_enabled(ui, None, "Rename Bin", None, true, tokens).clicked() {
@@ -991,6 +1701,7 @@ fn draw_bin_row(
             ui.close();
         }
     });
+    (drag_hovered, dropped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,16 +1709,18 @@ fn draw_media_list_row(
     ui: &mut egui::Ui,
     item: &MediaItem,
     bins: &[MediaBin],
+    ordered_ids: &[MediaId],
     project_rate: FrameRate,
     state: &mut MediaPanelState,
     tokens: &ThemeTokens,
     action: &mut MediaPanelAction,
     thumb_requests: &mut Vec<MediaId>,
-) {
+) -> Rect {
     let row_h = 34.0;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click_and_drag());
-    let selected = state.selected_media_id.as_ref() == Some(&item.id);
+    let selected = state.is_selected(&item.id);
+    let is_cut = state.is_cut(&item.id);
     if ui.is_rect_visible(rect) {
         request_thumb_if_needed(item, state, thumb_requests);
     }
@@ -1122,7 +1835,16 @@ fn draw_media_list_row(
         tokens.text_muted,
     );
 
-    handle_media_item_interactions(resp, item, bins, state, tokens, action);
+    if is_cut {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(RADIUS_SMALL),
+            tokens.panel_bg.gamma_multiply(0.45),
+        );
+    }
+
+    handle_media_item_interactions(resp, item, bins, ordered_ids, state, tokens, action);
+    rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1130,11 +1852,13 @@ fn draw_media_grid(
     ui: &mut egui::Ui,
     items: &[&MediaItem],
     bins: &[MediaBin],
+    ordered_ids: &[MediaId],
     project_rate: FrameRate,
     state: &mut MediaPanelState,
     tokens: &ThemeTokens,
     action: &mut MediaPanelAction,
     thumb_requests: &mut Vec<MediaId>,
+    item_rects: &mut Vec<(MediaId, Rect)>,
 ) {
     let avail_w = ui.available_width().max(100.0);
     let gap = 6.0;
@@ -1149,7 +1873,9 @@ fn draw_media_grid(
             for item in row {
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click_and_drag());
-                let selected = state.selected_media_id.as_ref() == Some(&item.id);
+                item_rects.push((item.id.clone(), rect));
+                let selected = state.is_selected(&item.id);
+                let is_cut = state.is_cut(&item.id);
                 if ui.is_rect_visible(rect) {
                     request_thumb_if_needed(item, state, thumb_requests);
                 }
@@ -1275,7 +2001,23 @@ fn draw_media_grid(
                     tokens.text_primary,
                 );
 
-                handle_media_item_interactions(resp, item, bins, state, tokens, action);
+                if is_cut {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(RADIUS_SMALL),
+                        tokens.panel_bg.gamma_multiply(0.45),
+                    );
+                }
+
+                handle_media_item_interactions(
+                    resp,
+                    item,
+                    bins,
+                    ordered_ids,
+                    state,
+                    tokens,
+                    action,
+                );
             }
         });
         ui.add_space(gap);
@@ -1286,6 +2028,7 @@ fn handle_media_item_interactions(
     resp: egui::Response,
     item: &MediaItem,
     bins: &[MediaBin],
+    ordered_ids: &[MediaId],
     state: &mut MediaPanelState,
     tokens: &ThemeTokens,
     action: &mut MediaPanelAction,
@@ -1308,21 +2051,42 @@ fn handle_media_item_interactions(
     let resp = resp.on_hover_text(tooltip);
 
     if resp.clicked() {
-        state.selected_media_id = Some(item.id.clone());
+        let mods = resp.ctx.input(|i| i.modifiers);
+        if mods.shift {
+            state.select_range(ordered_ids, &item.id, mods.command);
+        } else if mods.command {
+            state.toggle_select(&item.id);
+        } else {
+            state.select_only(item.id.clone());
+        }
     }
     if resp.double_clicked() {
-        state.selected_media_id = Some(item.id.clone());
+        state.select_only(item.id.clone());
         *action = MediaPanelAction::FocusInspector;
     }
     if resp.drag_started() {
-        state.drag_media_id = Some(item.id.clone());
+        if !state.is_selected(&item.id) {
+            state.select_only(item.id.clone());
+        }
+        state.marquee_start = None;
+        state.dragging_media_ids = state.selected_ids_ordered(ordered_ids);
     }
     if resp.secondary_clicked() {
-        state.selected_media_id = Some(item.id.clone());
+        if !state.is_selected(&item.id) {
+            state.select_only(item.id.clone());
+        }
         state.context_media = Some(item.id.clone());
     }
 
     resp.context_menu(|ui| {
+        let target_ids = state.selected_ids_or(&item.id, ordered_ids);
+        let multi = target_ids.len() > 1;
+        let count_suffix = if multi {
+            format!(" ({})", target_ids.len())
+        } else {
+            String::new()
+        };
+
         if menu_row_button_enabled(
             ui,
             Some(Icon::Inspector),
@@ -1337,7 +2101,67 @@ fn handle_media_item_interactions(
             *action = MediaPanelAction::FocusInspector;
             ui.close();
         }
-        if menu_row_button_enabled(ui, Some(Icon::Folder), "Relink…", None, true, tokens).clicked()
+        if menu_row_button_enabled(
+            ui,
+            None,
+            &format!("Copy{count_suffix}"),
+            Some("Ctrl+C"),
+            true,
+            tokens,
+        )
+        .clicked()
+        {
+            state.clipboard = Some(MediaClipboard {
+                mode: MediaClipboardMode::Copy,
+                media_ids: target_ids.clone(),
+            });
+            ui.close();
+        }
+        if menu_row_button_enabled(
+            ui,
+            None,
+            &format!("Cut{count_suffix}"),
+            Some("Ctrl+X"),
+            true,
+            tokens,
+        )
+        .clicked()
+        {
+            state.clipboard = Some(MediaClipboard {
+                mode: MediaClipboardMode::Cut,
+                media_ids: target_ids.clone(),
+            });
+            ui.close();
+        }
+        let can_paste = state.has_clipboard();
+        if menu_row_button_enabled(ui, None, "Paste Here", Some("Ctrl+V"), can_paste, tokens)
+            .clicked()
+            && can_paste
+        {
+            *action = MediaPanelAction::PasteMedia {
+                bin_id: state.active_bin_id.clone(),
+            };
+            ui.close();
+        }
+        if menu_row_button_enabled(
+            ui,
+            Some(Icon::Trash),
+            &format!("Delete{count_suffix}"),
+            Some("Delete"),
+            true,
+            tokens,
+        )
+        .clicked()
+        {
+            *action = MediaPanelAction::RemoveMedia {
+                media_ids: target_ids.clone(),
+            };
+            ui.close();
+        }
+        menu_divider(ui, tokens);
+        if !multi
+            && menu_row_button_enabled(ui, Some(Icon::Folder), "Relink…", None, true, tokens)
+                .clicked()
         {
             *action = MediaPanelAction::RelinkMedia {
                 media_id: item.id.clone(),
@@ -1359,7 +2183,11 @@ fn handle_media_item_interactions(
         }
         menu_divider(ui, tokens);
         for lbl in MediaLabel::ALL {
-            let prefix = if item.label == lbl { "• " } else { "" };
+            let prefix = if !multi && item.label == lbl {
+                "• "
+            } else {
+                ""
+            };
             if menu_row_button_enabled(
                 ui,
                 None,
@@ -1371,7 +2199,7 @@ fn handle_media_item_interactions(
             .clicked()
             {
                 *action = MediaPanelAction::SetMediaLabel {
-                    media_ids: vec![item.id.clone()],
+                    media_ids: target_ids.clone(),
                     label: lbl,
                 };
                 ui.close();
@@ -1379,17 +2207,18 @@ fn handle_media_item_interactions(
         }
         if !bins.is_empty() {
             menu_divider(ui, tokens);
-            if item.bin_id.is_some()
+            let any_in_bin = multi || item.bin_id.is_some();
+            if any_in_bin
                 && menu_row_button_enabled(ui, None, "Move to Root", None, true, tokens).clicked()
             {
                 *action = MediaPanelAction::MoveMedia {
-                    media_ids: vec![item.id.clone()],
+                    media_ids: target_ids.clone(),
                     bin_id: None,
                 };
                 ui.close();
             }
             for bin in bins {
-                if item.bin_id.as_ref() != Some(&bin.id)
+                if (multi || item.bin_id.as_ref() != Some(&bin.id))
                     && menu_row_button_enabled(
                         ui,
                         Some(Icon::Folder),
@@ -1401,19 +2230,12 @@ fn handle_media_item_interactions(
                     .clicked()
                 {
                     *action = MediaPanelAction::MoveMedia {
-                        media_ids: vec![item.id.clone()],
+                        media_ids: target_ids.clone(),
                         bin_id: Some(bin.id.clone()),
                     };
                     ui.close();
                 }
             }
-        }
-        menu_divider(ui, tokens);
-        if menu_row_button_enabled(ui, Some(Icon::Trash), "Remove", None, true, tokens).clicked() {
-            *action = MediaPanelAction::RemoveMedia {
-                media_ids: vec![item.id.clone()],
-            };
-            ui.close();
         }
     });
 }
@@ -1542,5 +2364,159 @@ pub fn format_duration_short(duration: Tick, rate: FrameRate) -> String {
         tc[0..8].to_owned()
     } else {
         tc
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn ids(count: usize) -> Vec<MediaId> {
+        (1..=count)
+            .map(|i| MediaId::parse(format!("med-{i}")).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn shift_range_and_ctrl_toggle_selection_behave_accurately() {
+        let list = ids(6);
+        let mut state = MediaPanelState {
+            visible_media_ids: list.clone(),
+            ..Default::default()
+        };
+
+        // Plain click on 1st item, then Shift+Click on 5th selects 1..=5.
+        state.select_only(list[0].clone());
+        state.select_range(&list, &list[4], false);
+        assert_eq!(
+            state.selected_ids_ordered(&list),
+            vec![
+                list[0].clone(),
+                list[1].clone(),
+                list[2].clone(),
+                list[3].clone(),
+                list[4].clone(),
+            ]
+        );
+        assert_eq!(state.selected_media_id.as_ref(), Some(&list[4]));
+
+        // Re-Shift+Click backwards to 3rd narrows range around anchor (1st) to 1..=3.
+        state.select_range(&list, &list[2], false);
+        assert_eq!(
+            state.selected_ids_ordered(&list),
+            vec![list[0].clone(), list[1].clone(), list[2].clone()]
+        );
+
+        // Ctrl+Click toggles off 2nd item and toggles on 6th item.
+        state.toggle_select(&list[1]);
+        state.toggle_select(&list[5]);
+        assert_eq!(
+            state.selected_ids_ordered(&list),
+            vec![list[0].clone(), list[2].clone(), list[5].clone()]
+        );
+
+        // Select All selects every visible item.
+        state.select_all_visible(&list);
+        assert_eq!(state.selected_media_ids.len(), 6);
+    }
+
+    #[test]
+    fn marquee_selection_handles_replace_and_additive_modes() {
+        let list = ids(4);
+        let item_rects = vec![
+            (
+                list[0].clone(),
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(50.0, 50.0)),
+            ),
+            (
+                list[1].clone(),
+                Rect::from_min_max(Pos2::new(60.0, 0.0), Pos2::new(110.0, 50.0)),
+            ),
+            (
+                list[2].clone(),
+                Rect::from_min_max(Pos2::new(0.0, 60.0), Pos2::new(50.0, 110.0)),
+            ),
+            (
+                list[3].clone(),
+                Rect::from_min_max(Pos2::new(200.0, 200.0), Pos2::new(250.0, 250.0)),
+            ),
+        ];
+        let drag_box = Rect::from_min_max(Pos2::new(40.0, 40.0), Pos2::new(70.0, 70.0));
+        let base: HashSet<MediaId> = [list[3].clone()].into_iter().collect();
+
+        let replaced = compute_marquee_selection(&base, &item_rects, drag_box, false);
+        assert!(replaced.contains(&list[0]));
+        assert!(replaced.contains(&list[1]));
+        assert!(replaced.contains(&list[2]));
+        assert!(!replaced.contains(&list[3]));
+
+        let added = compute_marquee_selection(&base, &item_rects, drag_box, true);
+        assert_eq!(added.len(), 4);
+    }
+
+    #[test]
+    fn clipboard_copy_and_cut_stage_ordered_ids() {
+        let list = ids(4);
+        let mut state = MediaPanelState {
+            visible_media_ids: list.clone(),
+            ..Default::default()
+        };
+        state.select_only(list[1].clone());
+        state.toggle_select(&list[3]);
+
+        assert!(state.stage_clipboard(MediaClipboardMode::Cut));
+        assert!(state.is_cut(&list[1]));
+        assert!(state.is_cut(&list[3]));
+        assert!(!state.is_cut(&list[0]));
+
+        assert!(state.stage_clipboard(MediaClipboardMode::Copy));
+        assert!(!state.is_cut(&list[1]));
+        assert_eq!(
+            state.clipboard.as_ref().unwrap().media_ids,
+            vec![list[1].clone(), list[3].clone()]
+        );
+    }
+
+    #[test]
+    fn bin_chain_and_spring_load_trigger_accurately() {
+        let root_id = BinId::parse("bin-root").unwrap();
+        let child_id = BinId::parse("bin-child").unwrap();
+        let bins = vec![
+            MediaBin::new(root_id.clone(), "Footage", None, MediaLabel::None).unwrap(),
+            MediaBin::new(
+                child_id.clone(),
+                "B-Roll",
+                Some(root_id.clone()),
+                MediaLabel::None,
+            )
+            .unwrap(),
+        ];
+        let chain = build_bin_chain(&bins, Some(&child_id));
+        let names: Vec<&str> = chain.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["Footage", "B-Roll"]);
+        assert!(build_bin_chain(&bins, None).is_empty());
+
+        let ctx = egui::Context::default();
+        let mut slot: Option<(Option<BinId>, Instant)> = None;
+        let (p0, t0) = advance_spring_load(&ctx, &mut slot, None);
+        assert!(p0 < 0.2);
+        assert!(!t0);
+        assert!(slot.is_some());
+
+        // Switching target resets the timer cleanly.
+        let (p1, t1) = advance_spring_load(&ctx, &mut slot, Some(root_id.clone()));
+        assert!(p1 < 0.2);
+        assert!(!t1);
+
+        // Once full duration has elapsed, triggers immediately and clears slot.
+        slot = Some((
+            Some(root_id.clone()),
+            Instant::now() - Duration::from_secs_f32(BIN_SPRING_LOAD_SECS),
+        ));
+        let (p2, t2) = advance_spring_load(&ctx, &mut slot, Some(root_id));
+        assert_eq!(p2, 1.0);
+        assert!(t2);
+        assert!(slot.is_none());
     }
 }

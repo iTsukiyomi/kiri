@@ -19,9 +19,10 @@ pub use command::{
 pub use error::CoreError;
 pub use id::{BinId, ClipId, MAX_ID_LEN, MediaId, ProjectId, SequenceId, TrackId};
 pub use media::{
-    DEFAULT_STILL_DURATION_SECS, MAX_BINS_PER_PROJECT, MAX_MEDIA_ITEMS_PER_PROJECT,
-    MAX_MEDIA_NAME_LEN, MAX_MEDIA_PATH_LEN, MediaBin, MediaItem, MediaKind, MediaLabel,
-    MediaMetadata, MediaSortField, MediaViewMode, SortOrder,
+    ColorMatrix, ColorRange, DEFAULT_STILL_DURATION_SECS, MAX_BINS_PER_PROJECT,
+    MAX_MEDIA_ITEMS_PER_PROJECT, MAX_MEDIA_NAME_LEN, MAX_MEDIA_PATH_LEN, MediaBin, MediaItem,
+    MediaKind, MediaLabel, MediaMetadata, MediaSortField, MediaViewMode, PlaybackResolution,
+    SortOrder, ViewerZoomMode,
 };
 pub use project::{
     Clip, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_CLIPS_PER_TRACK, MAX_DIMENSION, MAX_PROJECT_NAME_LEN,

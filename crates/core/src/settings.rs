@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
+use crate::media::PlaybackResolution;
 use crate::shortcut::validate_shortcut_overrides;
 
 /// Current settings JSON schema version.
@@ -605,6 +606,9 @@ pub struct Settings {
     /// Maximum disk space allocated to cached media thumbnails in MiB (`16..=4096`).
     #[serde(default = "default_thumbnail_cache_mb")]
     pub thumbnail_cache_mb: u32,
+    /// Video preview decode resolution (`full`, `half`, or `quarter`).
+    #[serde(default)]
+    pub playback_resolution: PlaybackResolution,
 }
 
 const fn default_autosave_interval() -> u32 {
@@ -672,6 +676,7 @@ impl Default for Settings {
             autosave_versions_to_keep: DEFAULT_AUTOSAVE_VERSIONS,
             recent_projects: Vec::new(),
             thumbnail_cache_mb: DEFAULT_THUMBNAIL_CACHE_MB,
+            playback_resolution: PlaybackResolution::default(),
         }
     }
 }
@@ -815,6 +820,14 @@ impl Settings {
         let mut next = self.clone();
         next.thumbnail_cache_mb = validated;
         Ok(next)
+    }
+
+    /// Returns a copy with an updated playback resolution setting.
+    #[must_use]
+    pub fn with_playback_resolution(&self, resolution: PlaybackResolution) -> Self {
+        let mut next = self.clone();
+        next.playback_resolution = resolution;
+        next
     }
 }
 

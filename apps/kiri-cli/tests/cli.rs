@@ -489,3 +489,61 @@ fn media_probe_import_bins_and_thumbnail_cache_work_via_cli() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn viewer_load_step_zoom_and_frame_decode_work_via_cli() {
+    let ffmpeg = kiri_engine::resolve_media_tool("ffmpeg");
+    if Command::new(&ffmpeg).arg("-version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("viewer_cli");
+    let settings_path = dir.join("settings.json");
+    let clip_path = dir.join("clip2997.mp4");
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "smptebars=duration=0.5:size=128x72:rate=30000/1001",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&clip_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let batch_steps = serde_json::json!([
+        { "command": "settings.set", "params": { "playback_resolution": "quarter" } },
+        { "command": "viewer.load", "params": { "path": clip_path.to_str().unwrap() } },
+        { "command": "viewer.step", "params": { "frames": 4 } },
+        { "command": "viewer.set_zoom", "params": { "mode": "zoom", "factor": 1.5 } },
+        { "command": "viewer.frame", "params": { "frame": 4 } }
+    ]);
+    let batch_file = dir.join("viewer_batch.json");
+    fs::write(&batch_file, serde_json::to_vec(&batch_steps).unwrap()).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "batch",
+            batch_file.to_str().unwrap(),
+            "--settings",
+            settings_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["results"][2]["data"]["current_frame_index"], 4);
+    assert_eq!(json["results"][4]["data"]["width"], 32);
+    assert_eq!(json["results"][4]["data"]["height"], 18);
+    assert_eq!(json["results"][4]["data"]["resolution"], "quarter");
+
+    let _ = fs::remove_dir_all(&dir);
+}

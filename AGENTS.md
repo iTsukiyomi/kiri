@@ -48,6 +48,7 @@ Run the app and exercise each "Done when" item. For every step or fix that touch
 
 ## GitHub and README style
 - Keep everything visible on GitHub (repo description, `README.md`, release notes, and public docs) friendly, humanized, and written in simple everyday words. Avoid stiff jargon or marketing hype.
+- Never over-exaggerate or bloat `README.md`. Keep it short, simple, and limited to what actually works right now.
 - Always update `README.md` at the end of every step so it reflects what Kiri can actually do right now.
 - Only push to GitHub when the user explicitly asks to push.
 

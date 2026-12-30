@@ -14,6 +14,8 @@ pub mod project_dialogs;
 pub mod settings_window;
 pub mod shortcuts;
 pub mod theme;
+pub mod viewer_gpu;
+pub mod viewer_panel;
 pub mod welcome;
 
 pub use app::KiriApp;

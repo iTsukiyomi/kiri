@@ -49,7 +49,13 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(KiriApp::new(&cc.egui_ctx, engine)))),
+        Box::new(move |cc| {
+            Ok(Box::new(KiriApp::new_with_wgpu(
+                &cc.egui_ctx,
+                cc.wgpu_render_state.as_ref(),
+                engine,
+            )))
+        }),
     );
 
     match result {
